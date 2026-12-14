@@ -13,7 +13,29 @@ REPO="mhrdd47/backhaul-rust"
 RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
 SOURCE_TARBALL="https://github.com/${REPO}/archive/refs/heads/main.tar.gz"
 RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
-CONFIG_FILES="config-server.toml config-client.toml config-server-udpmux.toml config-client-udpmux.toml"
+# Role-specific sample configs: Iran side gets only server configs,
+# Kharej side only client configs. Role from BACKHAUL_ROLE
+# (iran/kharej/server/client), else asked on the terminal, else
+# sample configs are skipped (the menu creates what it needs).
+ROLE=""
+case "$(printf '%s' "${BACKHAUL_ROLE:-}" | tr '[:upper:]' '[:lower:]')" in
+  iran|server) ROLE="iran" ;;
+  kharej|client) ROLE="kharej" ;;
+esac
+if [ -z "$ROLE" ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+  printf '\nIs this server Iran or Kharej?\n  1) Iran (server / entry side)\n  2) Kharej (client / service side)\n' > /dev/tty
+  printf 'Enter 1 or 2: ' > /dev/tty
+  read -r _role_ans < /dev/tty || _role_ans=""
+  case "$_role_ans" in
+    1|iran|Iran|server) ROLE="iran" ;;
+    2|kharej|Kharej|client) ROLE="kharej" ;;
+  esac
+fi
+case "$ROLE" in
+  iran)   CONFIG_FILES="config-server.toml config-server-udpmux.toml" ;;
+  kharej) CONFIG_FILES="config-client.toml config-client-udpmux.toml" ;;
+  *)      CONFIG_FILES="" ;;
+esac
 
 say() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -56,8 +78,22 @@ install_binary() { # install_binary SRC
   }
 }
 
-# Download example configs into the current directory (never overwrite).
+# Remember the chosen role so the menu shows it as the previous choice.
+save_role() {
+  [ -n "$ROLE" ] || return 0
+  if [ "$(id -u)" = "0" ]; then _role_dir="/etc/backhaul"; else _role_dir="${HOME}/.config/backhaul"; fi
+  mkdir -p "$_role_dir" 2>/dev/null || return 0
+  printf '%s\n' "$ROLE" > "${_role_dir}/role.txt" 2>/dev/null || true
+}
+
+# Download this role's example configs only (never overwrite, never
+# download the other side's config files).
 fetch_configs() {
+  if [ -z "$CONFIG_FILES" ]; then
+    warn "role not chosen; skipping sample configs (run 'backhaul' and pick Iran or Kharej, or re-run with BACKHAUL_ROLE=iran|kharej)"
+    return 0
+  fi
+  say "Role: ${ROLE} - downloading only ${ROLE} sample configs"
   for f in $CONFIG_FILES; do
     if [ -f "./${f}" ]; then
       say "Keeping existing ./${f}"
@@ -103,6 +139,7 @@ if download "${RELEASE_BASE}/${ASSET}" "${TMP}/backhaul" 2>/dev/null \
   install_binary "${TMP}/backhaul"
   say "Installed prebuilt binary to ${DEST}"
   fetch_configs
+  save_role
 else
   warn "no prebuilt release binary for ${ASSET}; building from source"
 
@@ -139,6 +176,7 @@ else
     fi
   done
   fetch_configs
+  save_role
 fi
 
 # 3) Verify and print next steps.
@@ -158,25 +196,25 @@ cat <<EOF
 Next steps:
   Just run:
        backhaul
-  That opens the interactive Finglish menu - create and manage
-  tunnels with Q&A prompts (systemd service and firewall are set
-  up automatically). Run it on both servers: create the server
-  tunnel on the Iran/entry side, copy its backhaul:// link, then
-  create the client tunnel on the Kharej/service side and paste
-  the link.
+  It first asks whether this server is Iran or Kharej (showing your
+  previous choice; press Enter to keep it), then opens that side's
+  menu. Create the server tunnel on the Iran/entry side, copy its
+  backhaul:// link, then create the client tunnel on the
+  Kharej/service side and paste the link. Systemd service and
+  firewall ports are set up automatically. Forwarded ports can be
+  entered comma-separated, e.g. 444,443,8080 or 8443=443,53/udp.
 
-  Manual config (optional, example configs were downloaded):
+  Manual config (optional; only this role's sample configs were
+  downloaded):
   1. Generate a strong token and paste it into both configs:
        backhaul -gen-token
-  2. Server: edit config-server.toml (bind_addr, transport, token, ports), then:
+  2. Iran/server: edit config-server.toml (bind_addr, transport,
+     token, ports), then:
        backhaul -c config-server.toml
      Export a client link (enter your public IP/domain):
        backhaul -c config-server.toml -export-link -public-addr example.com:3080
-  3. Client: run directly from the link, no manual config:
+  3. Kharej/client: run directly from the link, no manual config:
        backhaul -link "backhaul://..."
-  4. Optional: test which protocol works best (~15s per protocol):
-       server: backhaul -c config-server.toml -test-server
-       client: backhaul -test -link "backhaul://..."
 
 Docs: https://github.com/${REPO}
 EOF

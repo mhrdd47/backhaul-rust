@@ -1,4 +1,4 @@
-// Interactive Finglish TUI menu (Rust-version addition, v0.8.0).
+// Interactive English TUI menu (v0.9.0: role-first Iran/Kharej).
 // Zero external crates. Opened by running `backhaul` with no
 // arguments on a TTY (or BACKHAUL_MENU_FORCE=1, used by tests).
 // All existing CLI flags keep working unchanged.
@@ -15,14 +15,14 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 const TRANSPORT_INFO: [(&str, &str); 8] = [
-    ("tcp", "sade va paydar, baraye bishtar-e karha khube (accept_udp ham dare)"),
-    ("tcpmux", "chand connection rooye ye TCP, sorat-e bala, baraye traffic-e ziad"),
-    ("ws", "WebSocket, mesle traffic-e web rad mishe, az firewall-ha rad mishe"),
-    ("wss", "WebSocket ba TLS (ramz-gozari shode), amn-tar, cert lazem dare"),
-    ("wsmux", "WebSocket + mux, sorat-e bala va shekl-e web"),
-    ("wssmux", "wsmux ba TLS, amn va sari, cert lazem dare"),
-    ("udp", "baraye bazi va VoIP, datagram-e mostaghim, ping-e kam"),
-    ("udpmux", "mux rooye UDP (makhsoos-e in version), baraye shabake-haye mahdood"),
+    ("tcp", "simple and stable, good for most uses (also supports accept_udp)"),
+    ("tcpmux", "multiple connections over one TCP connection, high speed, for heavy traffic"),
+    ("ws", "WebSocket, looks like web traffic and passes through firewalls"),
+    ("wss", "WebSocket with TLS (encrypted), more secure, requires a certificate"),
+    ("wsmux", "WebSocket + mux, high speed and looks like web traffic"),
+    ("wssmux", "wsmux with TLS, secure and fast, requires a certificate"),
+    ("udp", "for gaming and VoIP, direct datagrams, low ping"),
+    ("udpmux", "mux over UDP (specific to this version), for restricted networks"),
 ];
 
 // ------------------------------------------------------------ paths
@@ -53,9 +53,91 @@ fn unit_dir() -> PathBuf {
 }
 fn ensure_dirs() -> Result<(), String> {
     for d in [managed_dir(), tunnels_dir(), logs_dir(), certs_dir()] {
-        fs::create_dir_all(&d).map_err(|e| format!("sakht-e {}: {}", d.display(), e))?;
+        fs::create_dir_all(&d).map_err(|e| format!("creating {}: {}", d.display(), e))?;
     }
     Ok(())
+}
+// ------------------------------------------------------------ role (Iran/Kharej)
+/// Saved role from previous run: "iran" (server) or "kharej" (client).
+fn saved_role() -> Option<String> {
+    let text = fs::read_to_string(managed_dir().join("role.txt")).ok()?;
+    match text.trim() {
+        "iran" => Some("iran".into()),
+        "kharej" => Some("kharej".into()),
+        _ => None,
+    }
+}
+fn save_role(role: &str) {
+    let _ = ensure_dirs();
+    let _ = fs::write(managed_dir().join("role.txt"), format!("{}\n", role));
+}
+fn role_label(role: &str) -> &'static str {
+    if role == "iran" { "Iran" } else { "Kharej" }
+}
+fn role_tunnel_role(role: &str) -> &'static str {
+    if role == "iran" { "server" } else { "client" }
+}
+/// Ask Iran/Kharej at every menu start, showing the previous choice;
+/// Enter keeps it. Returns "iran"/"kharej", None on EOF/0 (exit).
+fn ask_role(ui: &Ui) -> Option<String> {
+    ui.banner();
+    let prev = saved_role();
+    ui.title("Is this server Iran or Kharej?");
+    ui.note("Iran = the entry point (server); users connect to this IP");
+    ui.note("Kharej = the service side (client); it connects to the Iran server");
+    if let Some(prev) = &prev {
+        println!("Previous choice: {}", role_label(prev));
+    }
+    println!("  1) Iran - server (entry point)");
+    println!("  2) Kharej - client (service side)");
+    println!("  0) Exit");
+    loop {
+        let prompt = match &prev {
+            Some(prev) => format!("Enter a number (Enter = keep {}): ", role_label(prev)),
+            None => "Enter a number: ".to_string(),
+        };
+        let ans = ui.read_line(&prompt)?;
+        let a = ans.trim().to_ascii_lowercase();
+        let role = match a.as_str() {
+            "" => match &prev {
+                Some(prev) => prev.clone(),
+                None => { ui.err("Choose an option: 1 for Iran, 2 for Kharej"); continue; }
+            },
+            "1" | "iran" | "server" => "iran".to_string(),
+            "2" | "kharej" | "client" => "kharej".to_string(),
+            "0" => return None,
+            _ => { ui.err("Invalid number: 1 for Iran, 2 for Kharej, 0 to exit"); continue; }
+        };
+        save_role(&role);
+        ui.ok(&format!("This server's side: {}", role_label(&role)));
+        return Some(role);
+    }
+}
+fn load_tunnels_role(role: &str) -> Vec<Tunnel> {
+    let want = role_tunnel_role(role);
+    load_tunnels().into_iter().filter(|t| t.role == want).collect()
+}
+/// Create only this side's sample config files (never the other
+/// side's), if they do not exist yet. Existing files are kept as-is.
+fn ensure_role_sample_files(role: &str) {
+    let _ = ensure_dirs();
+    let samples: [(&str, &str); 2] = if role == "iran" {
+        [("config-server.toml",
+          "# Backhaul server sample config (Iran side)\n# Replace the token with your own: backhaul -gen-token\n[server]\nbind_addr = \"0.0.0.0:3080\"\ntransport = \"tcp\"\ntoken = \"paste-generated-token-here\"\nports = [\"443\", \"8080=80\"]\nweb_port = 0\nlog_level = \"info\"\n"),
+         ("config-server-udpmux.toml",
+          "# Backhaul server sample config (Iran side, udpmux)\n[server]\nbind_addr = \"0.0.0.0:3080\"\ntransport = \"udpmux\"\ntoken = \"paste-generated-token-here\"\nports = [\"443\", \"53/udp\"]\nweb_port = 0\nlog_level = \"info\"\n")]
+    } else {
+        [("config-client.toml",
+          "# Backhaul client sample config (Kharej side)\n# Or skip this file and paste the server link in the menu.\n[client]\nremote_addr = \"example.com:3080\"\ntransport = \"tcp\"\ntoken = \"paste-generated-token-here\"\nconnection_pool = 8\nweb_port = 0\nlog_level = \"info\"\n"),
+         ("config-client-udpmux.toml",
+          "# Backhaul client sample config (Kharej side, udpmux)\n[client]\nremote_addr = \"example.com:3080\"\ntransport = \"udpmux\"\ntoken = \"paste-generated-token-here\"\nconnection_pool = 8\nweb_port = 0\nlog_level = \"info\"\n")]
+    };
+    for (name, text) in samples {
+        let path = managed_dir().join(name);
+        if !path.exists() {
+            let _ = fs::write(&path, text);
+        }
+    }
 }
 fn exe_path() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| args0())
@@ -96,14 +178,14 @@ impl Ui {
         println!("{}", self.c("1;36", "  |  _ \\ / _` |/ __| |/ / '_ \\ / _` | | | | |"));
         println!("{}", self.c("1;36", "  | |_) | (_| | (__|   <| | | | (_| | |_| | |"));
         println!("{}", self.c("1;36", "  |____/ \\__,_|\\___|_|\\_\\_| |_|\\__,_|\\__,_|_|"));
-        println!("   Backhaul Rust {} - menu-e modiriyat-e tunnel", VERSION);
+        println!("   Backhaul Rust {} - tunnel management menu", VERSION);
         println!("{}", self.c("1;36", &line));
     }
     fn title(&self, s: &str) {
         println!("\n{}", self.c("1;33", &format!("--- {} ---", s)));
     }
     fn err(&self, s: &str) {
-        println!("{}", self.c("1;31", &format!("khata: {}", s)));
+        println!("{}", self.c("1;31", &format!("Error: {}", s)));
     }
     fn ok(&self, s: &str) {
         println!("{}", self.c("1;32", s));
@@ -123,7 +205,7 @@ impl Ui {
             Err(_) => None,
         }
     }
-    /// Ask a question with a Finglish explanation beside it.
+    /// Ask a question with an explanation beside it.
     /// Empty answer returns `default` when given.
     fn ask(&self, question: &str, explanation: &str, default: Option<&str>) -> Option<String> {
         if !explanation.is_empty() {
@@ -137,7 +219,7 @@ impl Ui {
             let ans = self.read_line(&prompt)?;
             if ans.is_empty() {
                 if let Some(d) = default { return Some(d.to_string()); }
-                self.err("in bakhsh khali nemitune bashe, dobare vared kon");
+                self.err("This field cannot be empty; please enter it again");
                 continue;
             }
             return Some(ans);
@@ -147,14 +229,14 @@ impl Ui {
         if !explanation.is_empty() {
             println!("  {}", self.c("2", &format!("({})", explanation)));
         }
-        let hint = if default_yes { "are/kheyr [are]" } else { "are/kheyr [kheyr]" };
+        let hint = if default_yes { "yes/no [yes]" } else { "yes/no [no]" };
         loop {
             let ans = self.read_line(&format!("{} ({}): ", question, hint))?;
             let a = ans.to_ascii_lowercase();
             if a.is_empty() { return Some(default_yes); }
             if ["are", "a", "y", "yes", "bale"].contains(&a.as_str()) { return Some(true); }
             if ["kheyr", "kh", "n", "no", "na"].contains(&a.as_str()) { return Some(false); }
-            self.err("faghat 'are' ya 'kheyr' benevis");
+            self.err("Please enter only 'yes' or 'no'");
         }
     }
     /// Numbered choice with explanation per option. Returns index,
@@ -169,20 +251,20 @@ impl Ui {
             }
         }
         if allow_back {
-            println!("  0) bazgasht");
+            println!("  0) Back");
         }
         loop {
-            let ans = self.read_line("shomare ro vared kon: ")?;
+            let ans = self.read_line("Enter a number: ")?;
             match ans.parse::<usize>() {
                 Ok(0) if allow_back => return None,
                 Ok(n) if n >= 1 && n <= options.len() => return Some(n - 1),
-                _ => self.err(&format!("ye shomare beyn-e {} ta {} vared kon",
+                _ => self.err(&format!("Enter a number between {} and {}",
                                         if allow_back { 0 } else { 1 }, options.len())),
             }
         }
     }
     fn pause(&self) {
-        let _ = self.read_line("\nbaraye edame Enter bezan...");
+        let _ = self.read_line("\nPress Enter to continue...");
     }
 }
 
@@ -297,7 +379,7 @@ fn deserialize_cmds(s: &str) -> Vec<Vec<String>> {
 /// cleanup commands to store in meta; empty when nothing was opened.
 fn fw_open_persistent(ui: &Ui, name: &str, tcp: &[u16], udp: &[u16]) -> String {
     if std::env::var("BACKHAUL_NO_FIREWALL").map(|v| v == "1").unwrap_or(false) {
-        ui.note("firewall: BACKHAUL_NO_FIREWALL=1, port-ha baz nashodan (dasti baz kon)");
+        ui.note("Firewall: BACKHAUL_NO_FIREWALL=1, ports were not opened (open them manually)");
         return String::new();
     }
     let tcp_r = consolidate_ranges(tcp.to_vec());
@@ -306,7 +388,7 @@ fn fw_open_persistent(ui: &Ui, name: &str, tcp: &[u16], udp: &[u16]) -> String {
         .map(|&(a, b)| if a == b { a.to_string() } else { format!("{}-{}", a, b) })
         .collect::<Vec<_>>().join(", ");
     if !is_root() {
-        ui.note(&format!("firewall: root nisti, in port-ha ro dasti baz kon: TCP [{}] UDP [{}]",
+        ui.note(&format!("Firewall: you are not root; open these ports manually: TCP [{}] UDP [{}]",
                          fmt(&tcp_r), fmt(&udp_r)));
         return String::new();
     }
@@ -322,9 +404,9 @@ fn fw_open_persistent(ui: &Ui, name: &str, tcp: &[u16], udp: &[u16]) -> String {
     if let Some(bin) = which_tool("iptables") { candidates.push(("iptables", bin)); }
     if let Some(bin) = which_tool("nft") { candidates.push(("nftables", bin)); }
     if candidates.is_empty() {
-        ui.note(&format!("firewall: abzar-i peyda nashod, in port-ha ro dasti baz kon: TCP [{}] UDP [{}]",
+        ui.note(&format!("Firewall: no tool found; open these ports manually: TCP [{}] UDP [{}]",
                          fmt(&tcp_r), fmt(&udp_r)));
-        ui.note("age server-e abri dari, security group ro ham dasti baz kon");
+        ui.note("If this is a cloud server, also open the security group manually");
         return String::new();
     }
     let rng = |a: u16, b: u16, sep: &str| if a == b { a.to_string() } else { format!("{}{}{}", a, sep, b) };
@@ -393,21 +475,21 @@ fn fw_open_persistent(ui: &Ui, name: &str, tcp: &[u16], udp: &[u16]) -> String {
             println!("  [firewall] $ {}", cmd.join(" "));
             let (ok, out) = run_quiet(cmd);
             if !ok {
-                ui.err(&format!("firewall ba {} kar nakard: {}", tool,
-                                out.lines().next().unwrap_or("khata-ye nashenakhte")));
+                ui.err(&format!("Firewall with {} failed: {}", tool,
+                                out.lines().next().unwrap_or("unknown error")));
                 failed = true;
                 break;
             }
         }
         if !failed {
-            ui.ok(&format!("firewall: port-ha ba {} baz shodan (TCP [{}] UDP [{}])",
+            ui.ok(&format!("Firewall: ports opened with {} (TCP [{}] UDP [{}])",
                            tool, fmt(&tcp_r), fmt(&udp_r)));
             return serialize_cmds(&cleanup);
         }
         // roll back partial rules before trying the next tool
         for cmd in cleanup.iter().rev() { let _ = run_quiet(cmd); }
     }
-    ui.note(&format!("firewall: baz nashod, in port-ha ro dasti baz kon: TCP [{}] UDP [{}]",
+    ui.note(&format!("Firewall: could not open ports; open them manually: TCP [{}] UDP [{}]",
                      fmt(&tcp_r), fmt(&udp_r)));
     String::new()
 }
@@ -417,7 +499,7 @@ fn fw_close(ui: &Ui, serialized: &str) {
         let _ = run_quiet(cmd);
     }
     if !serialized.is_empty() {
-        ui.ok("firewall: rule-haye in tunnel baste shodan");
+        ui.ok("Firewall: this tunnel's rules have been removed");
     }
 }
 fn firewall_ports_for(transport: &str, tunnel_port: u16, forwarded: &[String]) -> (Vec<u16>, Vec<u16>) {
@@ -430,10 +512,14 @@ fn firewall_ports_for(transport: &str, tunnel_port: u16, forwarded: &[String]) -
     }
     if let Ok(mappings) = parse_port_mappings(forwarded) {
         for m in mappings {
-            match transport {
-                "udp" => udp.push(m.local_port),
-                "udpmux" => { tcp.push(m.local_port); udp.push(m.local_port); }
-                _ => tcp.push(m.local_port),
+            match m.proto.as_deref() {
+                Some("udp") => udp.push(m.local_port),
+                Some("tcp") => tcp.push(m.local_port),
+                _ => match transport {
+                    "udp" => udp.push(m.local_port),
+                    "udpmux" => { tcp.push(m.local_port); udp.push(m.local_port); }
+                    _ => tcp.push(m.local_port),
+                },
             }
         }
     }
@@ -443,7 +529,7 @@ fn firewall_ports_for(transport: &str, tunnel_port: u16, forwarded: &[String]) -
 // ------------------------------------------------------------ service control
 fn write_unit(t: &Tunnel) -> Result<PathBuf, String> {
     let dir = unit_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("sakht-e {}: {}", dir.display(), e))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {}", dir.display(), e))?;
     let wanted = if is_root() { "multi-user.target" } else { "default.target" };
     let text = format!(
 "[Unit]\nDescription=Backhaul tunnel {} ({} {})\nAfter=network-online.target\nWants=network-online.target\n\n\
@@ -452,7 +538,7 @@ fn write_unit(t: &Tunnel) -> Result<PathBuf, String> {
         t.name, t.role, t.transport,
         exe_path().display(), t.config_path().display(), wanted);
     let path = dir.join(t.unit_name());
-    fs::write(&path, text).map_err(|e| format!("neveshtan-e unit: {}", e))?;
+    fs::write(&path, text).map_err(|e| format!("writing unit: {}", e))?;
     Ok(path)
 }
 fn pid_alive(pid: i32) -> bool {
@@ -486,24 +572,24 @@ fn start_tunnel(ui: &Ui, t: &Tunnel) -> Result<String, String> {
         cmd.push(t.unit_name());
         let (ok, out) = run_quiet(&cmd);
         if ok {
-            ui.ok(&format!("service-e systemd sakhte va ejra shod: {} (bad az restart-e server ham khodkar miyad bala)",
+            ui.ok(&format!("systemd service created and started: {} (it will also start automatically after a server restart)",
                            t.unit_name()));
             return Ok("systemd".into());
         }
-        ui.err(&format!("systemd kar nakard ({}), ba ravesh-e pas-zamine ejra mikonam",
-                        out.lines().next().unwrap_or("khata")));
+        ui.err(&format!("systemd failed ({}); running it in the background instead",
+                        out.lines().next().unwrap_or("error")));
     } else {
-        ui.note(&format!("systemd dar dastres nist; unit file sakhte shod ({}) vali tunnel ba ravesh-e pas-zamine (mesle nohup) ejra mishe",
+        ui.note(&format!("systemd is not available; the unit file was created ({}) but the tunnel will run in the background (like nohup)",
                          unit_path.display()));
     }
     if let Some(pid) = tunnel_pid(t) {
         if pid_alive(pid) {
-            ui.note(&format!("tunnel az ghabl dare kar mikone (pid {})", pid));
+            ui.note(&format!("The tunnel is already running (pid {})", pid));
             return Ok("fallback".into());
         }
     }
     let log = fs::OpenOptions::new().create(true).append(true).open(t.log_path())
-        .map_err(|e| format!("baz kardan-e log: {}", e))?;
+        .map_err(|e| format!("opening log: {}", e))?;
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
     let child = std::process::Command::new(exe_path())
         .arg("-c").arg(t.config_path())
@@ -511,10 +597,10 @@ fn start_tunnel(ui: &Ui, t: &Tunnel) -> Result<String, String> {
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(log2))
         .spawn()
-        .map_err(|e| format!("ejra-ye tunnel: {}", e))?;
+        .map_err(|e| format!("running tunnel: {}", e))?;
     let pid = child.id();
     let _ = fs::write(t.pid_path(), pid.to_string());
-    ui.ok(&format!("tunnel dar pas-zamine ejra shod (pid {}, log: {})", pid, t.log_path().display()));
+    ui.ok(&format!("Tunnel started in the background (pid {}, log: {})", pid, t.log_path().display()));
     Ok("fallback".into())
 }
 fn stop_tunnel(ui: &Ui, t: &Tunnel, disable: bool) {
@@ -535,7 +621,7 @@ fn stop_tunnel(ui: &Ui, t: &Tunnel, disable: bool) {
         }
         let _ = fs::remove_file(t.pid_path());
     }
-    ui.ok(&format!("tunnel-e '{}' motevaghef shod", t.name));
+    ui.ok(&format!("Tunnel '{}' stopped", t.name));
 }
 fn restart_tunnel(ui: &Ui, t: &mut Tunnel) {
     if systemd_available() && t.mode == "systemd" {
@@ -548,10 +634,10 @@ fn restart_tunnel(ui: &Ui, t: &mut Tunnel) {
         cmd.push(t.unit_name());
         let (ok, out) = run_quiet(&cmd);
         if ok {
-            ui.ok(&format!("tunnel-e '{}' restart shod", t.name));
+            ui.ok(&format!("Tunnel '{}' restarted", t.name));
             return;
         }
-        ui.err(&format!("restart ba systemd nashod: {}", out.lines().next().unwrap_or("")));
+        ui.err(&format!("Restart with systemd failed: {}", out.lines().next().unwrap_or("")));
     }
     stop_tunnel(ui, t, false);
     match start_tunnel(ui, t) {
@@ -560,7 +646,7 @@ fn restart_tunnel(ui: &Ui, t: &mut Tunnel) {
     }
 }
 fn show_logs(ui: &Ui, t: &Tunnel) {
-    ui.title(&format!("log-e tunnel-e {}", t.name));
+    ui.title(&format!("Logs for tunnel {}", t.name));
     if systemd_available() && t.mode == "systemd" {
         if let Some(j) = which_tool("journalctl") {
             let mut cmd = vec![j, "-u".into(), t.unit_name(), "-n".into(), "50".into(),
@@ -577,9 +663,9 @@ fn show_logs(ui: &Ui, t: &Tunnel) {
             for l in lines.iter().skip(lines.len().saturating_sub(50)) {
                 println!("{}", l);
             }
-            if lines.is_empty() { ui.note("log khaliye"); }
+            if lines.is_empty() { ui.note("The log is empty"); }
         }
-        Err(_) => ui.note("log-i peyda nashod"),
+        Err(_) => ui.note("No log found"),
     }
 }
 
@@ -620,7 +706,7 @@ fn draft_config_toml(d: &Draft) -> String {
         let ports = d.ports.iter().map(|p| format!("\"{}\"", toml_escape(p)))
             .collect::<Vec<_>>().join(", ");
         format!(
-"# Backhaul server config - tunnel '{}' (sakhte shode ba menu)\n# NOTE: in file token dare, mahramane negah-esh dar.\n[server]\n\
+"# Backhaul server config - tunnel '{}' (created with the menu)\n# NOTE: this file contains a token; keep it private.\n[server]\n\
 bind_addr = \"0.0.0.0:{}\"\ntransport = \"{}\"\ntoken = \"{}\"\nports = [{}]\n\
 heartbeat = {}\nkeepalive_period = {}\nnodelay = {}\naccept_udp = {}\n\
 channel_size = 2048\nmux_con = {}\nmux_version = 1\nmux_framesize = 32768\n\
@@ -632,7 +718,7 @@ log_level = \"{}\"\nskip_optz = true\n",
             toml_escape(&d.tls_cert), toml_escape(&d.tls_key), d.web_port, d.log_level)
     } else {
         format!(
-"# Backhaul client config - tunnel '{}' (sakhte shode ba menu)\n# NOTE: in file token dare, mahramane negah-esh dar.\n[client]\n\
+"# Backhaul client config - tunnel '{}' (created with the menu)\n# NOTE: this file contains a token; keep it private.\n[client]\n\
 remote_addr = \"{}\"\ntransport = \"{}\"\ntoken = \"{}\"\n\
 connection_pool = {}\naggressive_pool = false\nkeepalive_period = {}\n\
 nodelay = {}\nretry_interval = 3\ndial_timeout = 10\n\
@@ -665,31 +751,23 @@ fn draft_server_config(d: &Draft) -> ServerConfig {
     apply_defaults(&mut cfg);
     cfg.server
 }
-fn show_link_and_qr(ui: &Ui, link: &str) {
-    println!("\nlink-e config (in ro bede be server-e client):");
+fn show_link(ui: &Ui, link: &str) {
+    println!("\nConfig link (give this to the client server):");
     println!("{}", ui.c("1;32", link));
-    ui.note("hoshdar: in link token ro toosh dare, mesle password-e, public-esh nakon");
-    match crate::qr::render(link.as_bytes(), ui.color) {
-        Some(qr) => {
-            println!("\nQR code-e link (ba gooshi scan kon):");
-            print!("{}", qr);
-        }
-        None => ui.note("link baraye QR kheili boland-e, faghat khod-e link ro copy kon"),
-    }
+    ui.note("Warning: this link contains the token, like a password; do not make it public");
 }
-
 // ------------------------------------------------------------ wizard helpers
 fn ask_name(ui: &Ui, existing: &[Tunnel]) -> Option<String> {
     loop {
-        let name = ui.ask("esm-e tunnel chi bashe? (mesal: tunnel-almany)",
-                          "ye esm-e delkhah baraye in tunnel, faghat harf, adad, - va _",
+        let name = ui.ask("What should the tunnel name be? (example: tunnel-germany)",
+                          "Any name you like for this tunnel; only letters, numbers, - and _",
                           None)?;
         if !valid_tunnel_name(&name) {
-            ui.err("esm motabar nist: faghat harf-e englisi, adad, - va _ (haddaksar 40 harf)");
+            ui.err("Invalid name: only English letters, numbers, - and _ (maximum 40 characters)");
             continue;
         }
         if existing.iter().any(|t| t.name == name) {
-            ui.err("in esm ghablan estefade shode, ye esm-e dige entekhab kon");
+            ui.err("This name is already in use; choose another name");
             continue;
         }
         return Some(name);
@@ -698,9 +776,9 @@ fn ask_name(ui: &Ui, existing: &[Tunnel]) -> Option<String> {
 fn ask_transport(ui: &Ui, current: Option<&str>) -> Option<String> {
     let mut options: Vec<(&str, &str)> = TRANSPORT_INFO.to_vec();
     if let Some(cur) = current {
-        options.insert(0, ("hamoon ghabli bemune", cur));
+        options.insert(0, ("Keep the current one", cur));
     }
-    let idx = ui.choose("transport (protocol-e tunnel) kodom bashe? (bayad do taraf yeki bashe)",
+    let idx = ui.choose("Which transport (tunnel protocol)? (both sides must match)",
                         &options, true)?;
     if current.is_some() {
         if idx == 0 { return current.map(|s| s.to_string()); }
@@ -717,25 +795,25 @@ fn ask_port(ui: &Ui, question: &str, explanation: &str, default: u16,
                 let port = p as u16;
                 if let Some(transport) = check_free {
                     if !tunnel_port_free(transport, port) {
-                        ui.err(&format!("port-e {} alan eshghal-e (ye barname-ye dige dare estefade mikone), ye port-e dige bede", port));
+                        ui.err(&format!("Port {} is already in use (another program is using it); enter a different port", port));
                         continue;
                     }
                 }
                 return Some(port);
             }
-            _ => ui.err("port bayad ye adad beyn-e 1 ta 65535 bashe"),
+            _ => ui.err("Port must be a number between 1 and 65535"),
         }
     }
 }
 fn ask_token(ui: &Ui, current: Option<&str>) -> Option<String> {
     let mut options: Vec<(&str, &str)> = vec![
-        ("token-e random besaz", "pishnahad mishe, amn-tar-e"),
-        ("khodam token vared mikonam", "bayad daghighan mesle token-e taraf-e moghabel bashe"),
+        ("Generate a random token", "recommended, more secure"),
+        ("I'll enter a token myself", "must match the other side's token exactly"),
     ];
     if current.is_some() {
-        options.insert(0, ("hamoon token-e ghabli bemune", "taghir nemikone"));
+        options.insert(0, ("Keep the current token", "it won't change"));
     }
-    let idx = ui.choose("token (ramz-e tunnel) chetor bashe?", &options, true)?;
+    let idx = ui.choose("How should the token (tunnel password) be set?", &options, true)?;
     let base = if current.is_some() { 1 } else { 0 };
     if current.is_some() && idx == 0 {
         return current.map(|s| s.to_string());
@@ -743,17 +821,17 @@ fn ask_token(ui: &Ui, current: Option<&str>) -> Option<String> {
     if idx == base {
         match gen_token(48) {
             Ok(t) => {
-                println!("token-e sakhte shode: {}", ui.c("1;32", &t));
-                ui.note("in token ro yeja yaddasht kon, baraye taraf-e moghabel lazem-e");
+                println!("Generated token: {}", ui.c("1;32", &t));
+                ui.note("Write this token down somewhere; the other side will need it");
                 return Some(t);
             }
             Err(e) => { ui.err(&e); return None; }
         }
     }
     loop {
-        let t = ui.ask("token ro vared kon", "haddaghal 8 harf, bedoon-e fasele", None)?;
+        let t = ui.ask("Enter the token", "at least 8 characters, no spaces", None)?;
         if t.len() < 8 || t.contains(char::is_whitespace) || t.contains('"') {
-            ui.err("token zaeef-e ya motabar nist: haddaghal 8 harf, bedoon-e fasele va \"");
+            ui.err("Token is too weak or invalid: at least 8 characters, no spaces or \"");
             continue;
         }
         return Some(t);
@@ -762,34 +840,50 @@ fn ask_token(ui: &Ui, current: Option<&str>) -> Option<String> {
 fn ask_ports(ui: &Ui, transport: &str, current: Option<&[String]>) -> Option<Vec<String>> {
     let default = current.map(|p| p.join(",")).unwrap_or_else(|| "443".into());
     loop {
-        let ans = ui.ask("che port-hayi forward beshan? (ba , joda kon, mesal: 443,8080=80)",
-                         "port-haye vorudi-ye in server ke be client miran; 8080=80 yani 8080-e inja be 80-e client; range ham mishe: 443-600",
+        let ans = ui.ask("Which ports should be opened/forwarded? (separate several with commas, example: 443, 8080, 8443=443, 53/udp)",
+                         "all ports are opened together, not limited to one port; 8443=443 means port 8443 here forwards to 443 on the client; /udp or /tcp sets the protocol; ranges also work: 443-600",
                          Some(&default))?;
         let ports: Vec<String> = ans.split(',').map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()).collect();
         if ports.is_empty() {
-            ui.err("haddaghal ye port lazem-e");
+            ui.err("At least one port is required");
             continue;
         }
         match parse_port_mappings(&ports) {
             Ok(mappings) => {
                 // check forwarded ports are free (skip huge ranges' tail)
+                // duplicate local port+protocol entries are a mistake
+                let mut seen: Vec<(u16, String)> = Vec::new();
+                let mut dup: Option<u16> = None;
+                for m in &mappings {
+                    let proto = m.proto.clone().unwrap_or_else(|| transport.to_string());
+                    if seen.contains(&(m.local_port, proto.clone())) { dup = Some(m.local_port); break; }
+                    seen.push((m.local_port, proto));
+                }
+                if let Some(p) = dup {
+                    ui.err(&format!("Port {} was entered twice; once is enough", p));
+                    continue;
+                }
                 let mut busy: Option<u16> = None;
                 for m in mappings.iter().take(512) {
-                    let free = match transport {
-                        "udp" => port_free_udp(m.local_port),
-                        "udpmux" => port_free_tcp(m.local_port) && port_free_udp(m.local_port),
-                        _ => port_free_tcp(m.local_port),
+                    let free = match m.proto.as_deref() {
+                        Some("udp") => port_free_udp(m.local_port),
+                        Some("tcp") => port_free_tcp(m.local_port),
+                        _ => match transport {
+                            "udp" => port_free_udp(m.local_port),
+                            "udpmux" => port_free_tcp(m.local_port) && port_free_udp(m.local_port),
+                            _ => port_free_tcp(m.local_port),
+                        },
                     };
                     if !free { busy = Some(m.local_port); break; }
                 }
                 if let Some(p) = busy {
-                    ui.err(&format!("port-e forward-e {} alan eshghal-e, ye port-e dige entekhab kon", p));
+                    ui.err(&format!("Forward port {} is already in use; choose a different port", p));
                     continue;
                 }
                 return Some(ports);
             }
-            Err(e) => ui.err(&format!("format-e port dorost nist ({}), mesal: 443 ya 8080=80 ya 443-600", e)),
+            Err(e) => ui.err(&format!("Invalid port format ({}), example: 443, 8080, 8443=443, 53/udp", e)),
         }
     }
 }
@@ -797,7 +891,7 @@ fn ask_host(ui: &Ui, question: &str, explanation: &str, current: Option<&str>) -
     loop {
         let host = ui.ask(question, explanation, current)?;
         if valid_host(&host) { return Some(host); }
-        ui.err("IP ya domain motabar nist (mesal: 1.2.3.4 ya example.com)");
+        ui.err("Invalid IP or domain (example: 1.2.3.4 or example.com)");
     }
 }
 fn ask_int_range(ui: &Ui, question: &str, explanation: &str, default: i64,
@@ -806,39 +900,39 @@ fn ask_int_range(ui: &Ui, question: &str, explanation: &str, default: i64,
         let ans = ui.ask(question, explanation, Some(&default.to_string()))?;
         match ans.parse::<i64>() {
             Ok(v) if v >= min && v <= max => return Some(v),
-            _ => ui.err(&format!("ye adad beyn-e {} ta {} vared kon", min, max)),
+            _ => ui.err(&format!("Enter a number between {} and {}", min, max)),
         }
     }
 }
 fn ask_advanced(ui: &Ui, d: &mut Draft) -> Option<()> {
-    let want = ui.ask_yes_no("tanzimat-e pishrafte mikhay taghir bedi?",
-                             "age kheyr bezani, pishfarz-haye khub estefade mishan", false)?;
+    let want = ui.ask_yes_no("Do you want to change the advanced settings?",
+                             "if you choose no, sensible defaults will be used", false)?;
     if !want { return Some(()); }
     if d.role == "server" {
-        d.heartbeat = ask_int_range(ui, "heartbeat (sanie)",
-            "har chand sanie ye ping-e negahdarande ferestade beshe", d.heartbeat, 1, 3600)?;
+        d.heartbeat = ask_int_range(ui, "heartbeat (seconds)",
+            "how often a keepalive ping is sent, in seconds", d.heartbeat, 1, 3600)?;
         d.mux_con = ask_int_range(ui, "mux_con",
-            "haddaksar chand connection-e hamzaman rooye har session", d.mux_con, 1, 1024)?;
+            "maximum simultaneous connections per session", d.mux_con, 1, 1024)?;
     } else {
         d.connection_pool = ask_int_range(ui, "connection_pool",
-            "chand connection-e amade be server negah dare (bishtar = sorat-e bishtar)", d.connection_pool, 1, 256)?;
+            "how many ready connections to keep to the server (more = higher speed)", d.connection_pool, 1, 256)?;
     }
-    d.keepalive = ask_int_range(ui, "keepalive_period (sanie)",
-        "baraye zende negah dashtan-e connection-e khali", d.keepalive, 1, 3600)?;
-    d.nodelay = ui.ask_yes_no("nodelay faal bashe?",
-        "takhir-e kuchik ro hazf mikone, baraye bazi va chat behtar-e", d.nodelay)?;
+    d.keepalive = ask_int_range(ui, "keepalive_period (seconds)",
+        "keeps idle connections alive", d.keepalive, 1, 3600)?;
+    d.nodelay = ui.ask_yes_no("Enable nodelay?",
+        "removes small delays; better for gaming and chat", d.nodelay)?;
     if d.transport == "tcp" {
-        d.accept_udp = ui.ask_yes_no("accept_udp faal bashe?",
-            "traffic-e UDP ro ham az dakhel-e tunnel-e TCP rad mikone", d.accept_udp)?;
+        d.accept_udp = ui.ask_yes_no("Enable accept_udp?",
+            "also passes UDP traffic through the TCP tunnel", d.accept_udp)?;
     }
-    d.web_port = ask_int_range(ui, "web_port (0 = khamoosh)",
-        "safhe-ye vaziyat-e web; ramz nadare, faghat age firewall dari roshan-esh kon", d.web_port, 0, 65535)?;
+    d.web_port = ask_int_range(ui, "web_port (0 = off)",
+        "web status page; it has no password, only enable it if you have a firewall", d.web_port, 0, 65535)?;
     if d.web_port > 0 {
-        ui.note("hoshdar: web UI ramz nadare va rooye 0.0.0.0 baz mishe, hatman firewall-esh kon");
+        ui.note("Warning: the web UI has no password and listens on 0.0.0.0; make sure to firewall it");
     }
-    let levels = [("info", "mamooli"), ("warn", "faghat hoshdar va khata"),
-                  ("debug", "joziat-e bishtar baraye eyb-yabi"), ("error", "faghat khata")];
-    if let Some(idx) = ui.choose("log_level chi bashe?", &levels, true) {
+    let levels = [("info", "normal"), ("warn", "warnings and errors only"),
+                  ("debug", "more detail for troubleshooting"), ("error", "errors only")];
+    if let Some(idx) = ui.choose("What should log_level be?", &levels, true) {
         d.log_level = levels[idx].0.to_string();
     }
     Some(())
@@ -847,30 +941,30 @@ fn setup_tls_cert(ui: &Ui, d: &mut Draft) -> Option<()> {
     if d.role != "server" || !(d.transport == "wss" || d.transport == "wssmux") {
         return Some(());
     }
-    ui.title("cert-e TLS");
-    ui.note("transport-e entekhabi TLS lazem dare, cert bayad bashe");
+    ui.title("TLS certificate");
+    ui.note("The selected transport requires TLS, so a certificate is required");
     let options = [
-        ("cert-e self-signed khodkar besaz", "sari va bedoon-e dardesar, baraye tunnel kafiye"),
-        ("cert-e amade daram", "masir-e file-e cert va key ro midam"),
+        ("Generate a self-signed certificate automatically", "fast and hassle-free, enough for a tunnel"),
+        ("I have an existing certificate", "I'll provide the cert and key file paths"),
     ];
-    let idx = ui.choose("cert chetor bashe?", &options, true)?;
+    let idx = ui.choose("How should the certificate be provided?", &options, true)?;
     if idx == 1 {
         loop {
-            let cert = ui.ask("masir-e file-e cert", "mesal: /etc/ssl/cert.crt", None)?;
-            let key = ui.ask("masir-e file-e key", "mesal: /etc/ssl/cert.key", None)?;
+            let cert = ui.ask("Path to the cert file", "example: /etc/ssl/cert.crt", None)?;
+            let key = ui.ask("Path to the key file", "example: /etc/ssl/cert.key", None)?;
             if Path::new(&cert).exists() && Path::new(&key).exists() {
                 d.tls_cert = cert;
                 d.tls_key = key;
                 return Some(());
             }
-            ui.err("in file-ha peyda nashodan, masir ro check kon");
+            ui.err("These files were not found; check the paths");
         }
     }
     let _ = ensure_dirs();
     let cert = certs_dir().join(format!("{}.crt", d.name));
     let key = certs_dir().join(format!("{}.key", d.name));
     let Some(openssl) = which_tool("openssl") else {
-        ui.err("openssl peyda nashod, nemitunam cert besazam; cert-e amade bede ya openssl nasb kon");
+        ui.err("openssl was not found, so I can't create a certificate; provide an existing certificate or install openssl");
         return None;
     };
     let cmd: Vec<String> = vec![
@@ -885,10 +979,10 @@ fn setup_tls_cert(ui: &Ui, d: &mut Draft) -> Option<()> {
     if ok && cert.exists() && key.exists() {
         d.tls_cert = cert.display().to_string();
         d.tls_key = key.display().to_string();
-        ui.ok(&format!("cert-e self-signed sakhte shod: {}", cert.display()));
+        ui.ok(&format!("Self-signed certificate created: {}", cert.display()));
         Some(())
     } else {
-        ui.err(&format!("sakht-e cert nashod: {}", out.lines().last().unwrap_or("khata")));
+        ui.err(&format!("Creating the certificate failed: {}", out.lines().last().unwrap_or("error")));
         None
     }
 }
@@ -902,14 +996,14 @@ fn finalize_tunnel(ui: &Ui, d: &Draft, start_now: bool, open_fw: bool) -> Option
         mode: "fallback".into(), fw_cleanup: String::new(), scheduled: String::new(),
     };
     if let Err(e) = fs::write(t.config_path(), draft_config_toml(d)) {
-        ui.err(&format!("neveshtan-e config nashod: {}", e));
+        ui.err(&format!("Writing the config failed: {}", e));
         return None;
     }
-    ui.ok(&format!("config save shod: {}", t.config_path().display()));
+    ui.ok(&format!("Config saved: {}", t.config_path().display()));
     if d.role == "server" {
         match export_link(&draft_server_config(d), &join_host_port(&d.host, d.port)) {
             Ok(link) => t.link = link,
-            Err(e) => ui.err(&format!("sakht-e link nashod: {}", e)),
+            Err(e) => ui.err(&format!("Creating the link failed: {}", e)),
         }
         if open_fw {
             let (tcp, udp) = firewall_ports_for(&d.transport, d.port, &d.ports);
@@ -924,37 +1018,31 @@ fn finalize_tunnel(ui: &Ui, d: &Draft, start_now: bool, open_fw: bool) -> Option
     } else if let Err(e) = write_unit(&t) {
         ui.err(&e);
     } else {
-        ui.note("service sakhte shod vali ejra nashod; az bakhsh-e modiriyat start-esh kon");
+        ui.note("The service was created but not started; start it from the management section");
     }
     if let Err(e) = t.save_meta() { ui.err(&e); }
     Some(t)
 }
 
-fn create_tunnel_wizard(ui: &Ui) {
-    ui.title("sakht-e tunnel-e jadid");
+fn create_tunnel_wizard(ui: &Ui, role: &str) {
+    ui.title(if role == "iran" { "Create a server tunnel (Iran)" } else { "Create a client tunnel (Kharej)" });
     let existing = load_tunnels();
     let mut d = Draft::default();
-    // 1) role
-    let roles = [
-        ("server (Iran - dar-e vorudi)", "karbar be IP-e in server vasl mishe, traffic az inja varede tunnel mishe"),
-        ("client (Kharej - samte service)", "service-e asli inja-st, be server vasl mishe va traffic ro migire"),
-    ];
-    let Some(role_idx) = ui.choose("in server che naghshi dare?", &roles, true) else { return };
-    d.role = if role_idx == 0 { "server".into() } else { "client".into() };
-    // 2) name
+    d.role = role_tunnel_role(role).to_string();
+    // name
     let Some(name) = ask_name(ui, &existing) else { return };
     d.name = name;
 
     if d.role == "client" {
         let methods = [
-            ("link-e backhaul:// daram", "hame chiz khodkar az link khande mishe, raahat-tar-e"),
-            ("dasti vared mikonam", "IP, port, transport va token ro khodam midam"),
+            ("I have a backhaul:// link", "everything is read from the link automatically; easier"),
+            ("I'll enter it manually", "I'll provide the IP, port, transport and token myself"),
         ];
-        let Some(m) = ui.choose("tanzimat-e client chetor vared beshe?", &methods, true) else { return };
+        let Some(m) = ui.choose("How should the client settings be entered?", &methods, true) else { return };
         if m == 0 {
             loop {
-                let Some(link) = ui.ask("link ro paste kon",
-                                        "hamoon link-i ke server-e Iran dad, ba backhaul:// shoroo mishe",
+                let Some(link) = ui.ask("Paste the link",
+                                        "the link given by the Iran server, starting with backhaul://",
                                         None) else { return };
                 match parse_link(&link) {
                     Ok(data) => {
@@ -967,11 +1055,11 @@ fn create_tunnel_wizard(ui: &Ui) {
                         d.keepalive = data.keepalive_period;
                         d.accept_udp = data.accept_udp;
                         d.connection_pool = data.connection_pool;
-                        ui.ok(&format!("link khande shod: server {}:{} transport {}",
+                        ui.ok(&format!("Link read: server {}:{} transport {}",
                                        d.host, d.port, d.transport));
                         break;
                     }
-                    Err(e) => ui.err(&format!("link motabar nist ({}), dobare paste kon", e)),
+                    Err(e) => ui.err(&format!("Invalid link ({}); paste it again", e)),
                 }
             }
             if ask_advanced(ui, &mut d).is_none() { return; }
@@ -983,82 +1071,231 @@ fn create_tunnel_wizard(ui: &Ui) {
     let Some(transport) = ask_transport(ui, None) else { return };
     d.transport = transport;
     if d.role == "server" {
-        let Some(port) = ask_port(ui, "port-e tunnel chi bashe?",
-            "port-i ke client be in vasl mishe; bayad azad bashe va too firewall baz beshe",
+        let Some(port) = ask_port(ui, "What should the tunnel port be?",
+            "the port the client connects to; it must be free and opened in the firewall",
             3080, Some(&d.transport.clone())) else { return };
         d.port = port;
         let Some(token) = ask_token(ui, None) else { return };
         d.token = token;
         let Some(ports) = ask_ports(ui, &d.transport.clone(), None) else { return };
         d.ports = ports;
-        let Some(host) = ask_host(ui, "IP ya domain-e public-e in server chi-e?",
-            "hamoon adres-i ke client az biroon be in server mirese; khodet vared-esh kon",
+        let Some(host) = ask_host(ui, "What is this server's public IP or domain?",
+            "the address the client uses to reach this server from outside; enter it yourself",
             None) else { return };
         d.host = host;
     } else {
-        let Some(host) = ask_host(ui, "IP ya domain-e server-e Iran chi-e?",
-            "adres-e public-e server-i ke naghsh-e server dare", None) else { return };
+        let Some(host) = ask_host(ui, "What is the Iran server's IP or domain?",
+            "public address of the server acting as the server", None) else { return };
         d.host = host;
-        let Some(port) = ask_port(ui, "port-e tunnel-e server chande?",
-            "hamoon port-i ke rooye server entekhab shode", 3080, None) else { return };
+        let Some(port) = ask_port(ui, "What is the server's tunnel port?",
+            "the same port chosen on the server", 3080, None) else { return };
         d.port = port;
         let Some(token) = ask_token(ui, None) else { return };
         d.token = token;
-        ui.note("yadet bashe transport va token bayad daghighan mesle server bashan");
+        ui.note("Remember: the transport and token must match the server exactly");
     }
     if setup_tls_cert(ui, &mut d).is_none() { return; }
     if ask_advanced(ui, &mut d).is_none() { return; }
     finish_create(ui, &d);
 }
-fn finish_create(ui: &Ui, d: &Draft) {
-    ui.title("kholase-ye tunnel");
-    println!("  esm: {}", d.name);
-    println!("  naghsh: {}", if d.role == "server" { "server (Iran)" } else { "client (Kharej)" });
-    println!("  transport: {}", d.transport);
-    println!("  adres: {}", join_host_port(&d.host, d.port));
-    if d.role == "server" {
-        println!("  port-haye forward: {}", d.ports.join(", "));
+/// Read the last lines of a tunnel log (fallback log file).
+fn tunnel_log_tail(t: &Tunnel) -> String {
+    match fs::read_to_string(t.log_path()) {
+        Ok(text) => {
+            let lines: Vec<&str> = text.lines().collect();
+            lines.iter().skip(lines.len().saturating_sub(40))
+                .cloned().collect::<Vec<_>>().join("\n")
+        }
+        Err(_) => String::new(),
     }
-    let Some(start_now) = ui.ask_yes_no("alan tunnel ejra beshe?",
-        "service-e systemd sakhte mishe va bad az restart-e server ham khodkar miyad bala", true)
+}
+/// Explain in simple English why a tunnel may not be connecting,
+/// instead of showing a technical error. Returns (status label,
+/// explanation lines). Best-effort checks: process/service state,
+/// log hints (wrong token), and for clients whether the server
+/// address/port can be reached at all.
+fn connection_diagnosis(t: &Tunnel) -> (String, Vec<String>) {
+    let log = tunnel_log_tail(t).to_ascii_lowercase();
+    if log.contains("invalid token") || log.contains("invalid security token")
+        || log.contains("no hello_ack") {
+        return ("failed - wrong token".into(), vec![
+            "The tunnel could not connect: the token looks wrong.".into(),
+            "The token must be exactly the same on both sides. On the Iran side, show the link again and paste that same link on the Kharej side.".into(),
+        ]);
+    }
+    if !tunnel_active(t) {
+        if log.contains("address already in use") || log.contains("failed to listen") {
+            return ("failed - port already in use".into(), vec![
+                "The tunnel is not running.".into(),
+                format!("Reason: port {} is probably already used by another program. Pick a different tunnel port.", t.port),
+            ]);
+        }
+        return ("failed - not running".into(), vec![
+            "The tunnel is not running.".into(),
+            "Reason: the service failed to start. Open Manage tunnels -> Logs to see the last messages.".into(),
+        ]);
+    }
+    if t.role == "client" {
+        let addr = join_host_port(&t.host, t.port);
+        if t.transport == "udp" || t.transport == "udpmux" {
+            return match resolve_host_port(&addr) {
+                Ok(v) if !v.is_empty() => ("running".into(), vec![
+                    format!("The server address {} was found. If traffic still does not pass, UDP port {} is probably closed or blocked by a firewall/security group on the Iran server, or the token/transport does not match.", addr, t.port),
+                ]),
+                _ => ("failed - server address not found".into(), vec![
+                    format!("The tunnel could not connect: the server address {} could not be found.", addr),
+                    "Check the Iran server's IP/domain for typos, and that this server has internet/DNS access.".into(),
+                ]),
+            };
+        }
+        return match dial_tcp(&addr, Duration::from_secs(3)) {
+            Ok(_) => ("connected".into(), vec![
+                format!("The Iran server at {} can be reached. If traffic still does not pass, the token or transport probably does not match the server, or the forwarded ports are closed.", addr),
+            ]),
+            Err(e) => {
+                let reason = match e.kind() {
+                    io::ErrorKind::ConnectionRefused =>
+                        format!("Reason: the server answered but port {} is closed. The server tunnel may not be running there, or the port number is wrong.", t.port),
+                    io::ErrorKind::TimedOut =>
+                        format!("Reason: no answer from the server. Port {} is probably blocked by a firewall or cloud security group on the Iran server, or the server is off/unreachable.", t.port),
+                    _ =>
+                        format!("Reason: the server is unreachable, or port {} is closed/blocked by a firewall or security group. Check the IP/domain, that the Iran tunnel is running, and that the port is open.", t.port),
+                };
+                ("failed - cannot reach server".into(), vec![
+                    format!("The tunnel could not connect to the Iran server at {}.", addr),
+                    reason,
+                ])
+            }
+        };
+    }
+    // server: is the tunnel port actually listening?
+    if tunnel_port_free(&t.transport, t.port) {
+        ("failed - port not listening".into(), vec![
+            format!("The tunnel port {} is not listening yet.", t.port),
+            "The service may still be starting, or it failed. Wait a few seconds and check Tunnel status; if it stays stopped, open Manage tunnels -> Logs.".into(),
+        ])
+    } else {
+        ("running (listening)".into(), vec![
+            format!("This side is listening on port {}. If the Kharej side cannot connect, open port {} in this server's firewall and cloud security group, and make sure the client uses the same link/token.", t.port, t.port),
+        ])
+    }
+}
+fn masked_token(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() <= 8 {
+        return "********".into();
+    }
+    let first: String = chars.iter().take(4).collect();
+    let last: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{}...{}", first, last)
+}
+/// Complete summary shown right after a tunnel is created.
+fn show_created_summary(ui: &Ui, d: &Draft, t: &Tunnel, started: bool, open_fw: bool) {
+    if started {
+        thread::sleep(Duration::from_millis(600));
+    }
+    let (status, explanation) = if started {
+        connection_diagnosis(t)
+    } else {
+        ("created, not started yet".to_string(), Vec::new())
+    };
+    ui.title("Created tunnel summary");
+    println!("  Name: {}", t.name);
+    println!("  Side: {}", if t.role == "server" { "Iran (server)" } else { "Kharej (client)" });
+    println!("  Transport: {}", t.transport);
+    println!("  Tunnel port: {}", t.port);
+    if t.role == "server" {
+        println!("  Forwarded ports: {}", if d.ports.is_empty() { "-".to_string() } else { d.ports.join(", ") });
+        println!("  Public address: {}", join_host_port(&t.host, t.port));
+    } else {
+        println!("  Forwarded ports: set on the Iran side");
+        println!("  Server address: {}", join_host_port(&t.host, t.port));
+    }
+    println!("  Token: {}", masked_token(&d.token));
+    println!("  Config file: {}", t.config_path().display());
+    println!("  Systemd service: {}", t.unit_name());
+    if t.role == "server" {
+        let (tcp, udp) = firewall_ports_for(&d.transport, d.port, &d.ports);
+        let fmt = |v: &[u16]| {
+            let mut v = v.to_vec();
+            v.sort_unstable();
+            v.dedup();
+            v.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+        };
+        if open_fw && !t.fw_cleanup.is_empty() {
+            println!("  Firewall: opened automatically (TCP: {}; UDP: {})",
+                     if tcp.is_empty() { "-".into() } else { fmt(&tcp) },
+                     if udp.is_empty() { "-".into() } else { fmt(&udp) });
+        } else if open_fw {
+            println!("  Firewall: could not be opened automatically - open these ports manually (TCP: {}; UDP: {})",
+                     if tcp.is_empty() { "-".into() } else { fmt(&tcp) },
+                     if udp.is_empty() { "-".into() } else { fmt(&udp) });
+        } else {
+            println!("  Firewall: not opened (you chose not to) - open these ports manually (TCP: {}; UDP: {})",
+                     if tcp.is_empty() { "-".into() } else { fmt(&tcp) },
+                     if udp.is_empty() { "-".into() } else { fmt(&udp) });
+        }
+    } else {
+        println!("  Firewall: not needed on the client side");
+    }
+    println!("  Status: {}", status);
+    for line in &explanation {
+        ui.note(line);
+    }
+    if t.role == "server" && !t.link.is_empty() {
+        println!("  Link: {}", ui.c("1;32", &t.link));
+        ui.note("Warning: this link contains the token, like a password. Do not share it publicly.");
+    }
+}
+fn finish_create(ui: &Ui, d: &Draft) {
+    ui.title("Tunnel summary");
+    println!("  Name: {}", d.name);
+    println!("  Role: {}", if d.role == "server" { "server (Iran)" } else { "client (Kharej)" });
+    println!("  transport: {}", d.transport);
+    println!("  Address: {}", join_host_port(&d.host, d.port));
+    if d.role == "server" {
+        println!("  Forwarded ports: {}", d.ports.join(", "));
+    }
+    let Some(start_now) = ui.ask_yes_no("Start the tunnel now?",
+        "a systemd service is created and will also start automatically after a server restart", true)
         else { return };
     let open_fw = if d.role == "server" {
-        match ui.ask_yes_no("port-ha too firewall khodkar baz beshan?",
-            "ufw/firewalld/iptables/nftables har kodom bashe estefade mishe", true) {
+        match ui.ask_yes_no("Open the ports in the firewall automatically?",
+            "whichever of ufw/firewalld/iptables/nftables is available will be used", true) {
             Some(v) => v,
             None => return,
         }
     } else { false };
     let Some(t) = finalize_tunnel(ui, d, start_now, open_fw) else { return };
-    ui.ok(&format!("tunnel-e '{}' sakhte shod", t.name));
+    ui.ok(&format!("Tunnel '{}' created", t.name));
+    show_created_summary(ui, d, &t, start_now, open_fw);
     if t.role == "server" && !t.link.is_empty() {
-        show_link_and_qr(ui, &t.link);
-        ui.note("in link ro bebar rooye server-e Kharej, menu ro baz kon va client besaz");
+        ui.note("Take the link above to the Kharej server, open the menu there and create a client");
     }
 }
 
 // ------------------------------------------------------------ manage
-fn pick_tunnel(ui: &Ui, title: &str) -> Option<Tunnel> {
-    let tunnels = load_tunnels();
+fn pick_tunnel(ui: &Ui, title: &str, role: &str) -> Option<Tunnel> {
+    let tunnels = load_tunnels_role(role);
     if tunnels.is_empty() {
-        ui.note("hanooz tunnel-i sakhte nashode; az gozine-ye 1 ye tunnel besaz");
+        ui.note("No tunnel has been created for this side yet; create one with option 1");
         return None;
     }
     println!("{}", title);
     for (i, t) in tunnels.iter().enumerate() {
-        let status = if tunnel_active(t) { "faal" } else { "khamoosh" };
+        let status = if tunnel_active(t) { "active" } else { "stopped" };
         println!("  {}) {} - {} - {} - port {} - {}",
                  i + 1, t.name,
                  if t.role == "server" { "server/Iran" } else { "client/Kharej" },
                  t.transport, t.port, status);
     }
-    println!("  0) bazgasht");
+    println!("  0) Back");
     loop {
-        let ans = ui.read_line("shomare-ye tunnel: ")?;
+        let ans = ui.read_line("Tunnel number: ")?;
         match ans.parse::<usize>() {
             Ok(0) => return None,
             Ok(n) if n >= 1 && n <= tunnels.len() => return Some(tunnels[n - 1].clone()),
-            _ => ui.err("shomare motabar nist"),
+            _ => ui.err("Invalid number"),
         }
     }
 }
@@ -1092,28 +1329,28 @@ fn draft_from_tunnel(t: &Tunnel) -> Option<Draft> {
     Some(d)
 }
 fn edit_tunnel(ui: &Ui, t: &mut Tunnel) {
-    ui.title(&format!("virayesh-e tunnel-e {}", t.name));
+    ui.title(&format!("Edit tunnel {}", t.name));
     let Some(mut d) = draft_from_tunnel(t) else {
-        ui.err("config-e tunnel khande nashod");
+        ui.err("Could not read the tunnel config");
         return;
     };
     let was_active = tunnel_active(t);
     if was_active {
-        ui.note("baraye virayesh aval tunnel ro motevaghef mikonam");
+        ui.note("Stopping the tunnel first so it can be edited");
         stop_tunnel(ui, t, false);
         thread::sleep(Duration::from_millis(300));
     }
     let Some(transport) = ask_transport(ui, Some(&d.transport.clone())) else { return };
     d.transport = transport;
     if d.role == "server" {
-        let Some(port) = ask_port(ui, "port-e tunnel chi bashe?",
-            "port-i ke client be in vasl mishe", d.port, Some(&d.transport.clone())) else { return };
+        let Some(port) = ask_port(ui, "What should the tunnel port be?",
+            "the port the client connects to", d.port, Some(&d.transport.clone())) else { return };
         d.port = port;
     } else {
-        let Some(host) = ask_host(ui, "IP ya domain-e server chi-e?", "",
+        let Some(host) = ask_host(ui, "What is the server's IP or domain?", "",
                                   Some(&d.host.clone())) else { return };
         d.host = host;
-        let Some(port) = ask_port(ui, "port-e tunnel-e server chande?", "", d.port, None)
+        let Some(port) = ask_port(ui, "What is the server's tunnel port?", "", d.port, None)
             else { return };
         d.port = port;
     }
@@ -1123,7 +1360,7 @@ fn edit_tunnel(ui: &Ui, t: &mut Tunnel) {
         let Some(ports) = ask_ports(ui, &d.transport.clone(), Some(&d.ports.clone()))
             else { return };
         d.ports = ports;
-        let Some(host) = ask_host(ui, "IP ya domain-e public-e in server chi-e?", "",
+        let Some(host) = ask_host(ui, "What is this server's public IP or domain?", "",
                                   Some(&d.host.clone())) else { return };
         d.host = host;
     }
@@ -1136,7 +1373,7 @@ fn edit_tunnel(ui: &Ui, t: &mut Tunnel) {
     t.host = d.host.clone();
     t.fw_cleanup = String::new();
     if let Err(e) = fs::write(t.config_path(), draft_config_toml(&d)) {
-        ui.err(&format!("neveshtan-e config nashod: {}", e));
+        ui.err(&format!("Writing the config failed: {}", e));
         return;
     }
     if d.role == "server" {
@@ -1147,7 +1384,7 @@ fn edit_tunnel(ui: &Ui, t: &mut Tunnel) {
         t.fw_cleanup = fw_open_persistent(ui, &d.name, &tcp, &udp);
     }
     let _ = t.save_meta();
-    ui.ok("tanzimat-e jadid save shod");
+    ui.ok("New settings saved");
     if was_active {
         match start_tunnel(ui, t) {
             Ok(mode) => { t.mode = mode; let _ = t.save_meta(); }
@@ -1155,15 +1392,15 @@ fn edit_tunnel(ui: &Ui, t: &mut Tunnel) {
         }
     }
     if t.role == "server" && !t.link.is_empty() {
-        ui.note("link-e jadid (age token/port avaz shode, link-e ghabli dige kar nemikone):");
-        show_link_and_qr(ui, &t.link);
+        ui.note("New link (if the token/port changed, the old link no longer works):");
+        show_link(ui, &t.link);
     }
 }
 fn delete_tunnel(ui: &Ui, t: &Tunnel) {
-    let Some(yes) = ui.ask_yes_no(&format!("tunnel-e '{}' hazf beshe?", t.name),
-        "service motevaghef va hazf mishe, config pak mishe, firewall baste mishe", false)
+    let Some(yes) = ui.ask_yes_no(&format!("Delete tunnel '{}'?", t.name),
+        "the service will be stopped and removed, the config deleted, and the firewall closed", false)
         else { return };
-    if !yes { ui.note("hazf laghv shod"); return; }
+    if !yes { ui.note("Deletion cancelled"); return; }
     stop_tunnel(ui, t, true);
     fw_close(ui, &t.fw_cleanup);
     remove_scheduled_restart(ui, t, true);
@@ -1176,47 +1413,47 @@ fn delete_tunnel(ui: &Ui, t: &Tunnel) {
     let _ = fs::remove_file(t.config_path());
     let _ = fs::remove_file(t.meta_path());
     let _ = fs::remove_file(t.pid_path());
-    ui.ok(&format!("tunnel-e '{}' hazf shod", t.name));
+    ui.ok(&format!("Tunnel '{}' deleted", t.name));
 }
-fn manage_tunnels(ui: &Ui) {
+fn manage_tunnels(ui: &Ui, role: &str) {
     loop {
-        ui.title("modiriyat-e tunnel-ha");
-        let Some(mut t) = pick_tunnel(ui, "kodom tunnel?") else { return };
+        ui.title("Manage tunnels");
+        let Some(mut t) = pick_tunnel(ui, "Which tunnel?", role) else { return };
         loop {
-            ui.title(&format!("tunnel-e {} ({} - {} - port {})", t.name,
+            ui.title(&format!("Tunnel {} ({} - {} - port {})", t.name,
                               if t.role == "server" { "server/Iran" } else { "client/Kharej" },
                               t.transport, t.port));
-            println!("  vaziyat: {}", if tunnel_active(&t) { "faal" } else { "khamoosh" });
+            println!("  Status: {}", if tunnel_active(&t) { "active" } else { "stopped" });
             let mut options: Vec<(&str, &str)> = vec![
-                ("start", "tunnel ro ejra kon"),
-                ("stop", "tunnel ro motevaghef kon"),
-                ("restart", "tunnel ro dobare ejra kon"),
-                ("virayesh", "port, transport, token va port-haye forward ro avaz kon"),
-                ("log", "akharin log-ha ro neshon bede"),
+                ("Start", "start the tunnel"),
+                ("Stop", "stop the tunnel"),
+                ("Restart", "restart the tunnel"),
+                ("Edit", "change port, transport, token and forwarded ports"),
+                ("Logs", "show the latest logs"),
             ];
             if t.role == "server" {
-                options.push(("neshon dadan-e link + QR", "link-e config baraye client"));
+                options.push(("Show link", "config link for the client"));
             }
-            options.push(("hazf", "tunnel ro kamel hazf kon"));
-            let Some(idx) = ui.choose("chi kar konam?", &options, true) else { break };
+            options.push(("Delete", "delete the tunnel completely"));
+            let Some(idx) = ui.choose("What would you like to do?", &options, true) else { break };
             let label = options[idx].0;
             match label {
-                "start" => match start_tunnel(ui, &t) {
+                "Start" => match start_tunnel(ui, &t) {
                     Ok(mode) => { t.mode = mode; let _ = t.save_meta(); }
                     Err(e) => ui.err(&e),
                 },
-                "stop" => stop_tunnel(ui, &t, false),
-                "restart" => restart_tunnel(ui, &mut t),
-                "virayesh" => edit_tunnel(ui, &mut t),
-                "log" => show_logs(ui, &t),
-                "neshon dadan-e link + QR" => {
+                "Stop" => stop_tunnel(ui, &t, false),
+                "Restart" => restart_tunnel(ui, &mut t),
+                "Edit" => edit_tunnel(ui, &mut t),
+                "Logs" => show_logs(ui, &t),
+                "Show link" => {
                     if t.link.is_empty() {
-                        ui.err("link-i baraye in tunnel sabt nashode");
+                        ui.err("No link is saved for this tunnel");
                     } else {
-                        show_link_and_qr(ui, &t.link);
+                        show_link(ui, &t.link);
                     }
                 }
-                "hazf" => { delete_tunnel(ui, &t); break; }
+                "Delete" => { delete_tunnel(ui, &t); break; }
                 _ => {}
             }
             // refresh record after actions
@@ -1309,11 +1546,11 @@ fn established_connections(t: &Tunnel) -> Option<usize> {
     }
     Some(count)
 }
-fn show_status(ui: &Ui) {
-    ui.title("vaziyat-e tunnel-ha");
-    let tunnels = load_tunnels();
+fn show_status(ui: &Ui, role: &str) {
+    ui.title("Tunnel status");
+    let tunnels = load_tunnels_role(role);
     if tunnels.is_empty() {
-        ui.note("hanooz tunnel-i sakhte nashode");
+        ui.note("No tunnel has been created yet");
         return;
     }
     for t in &tunnels {
@@ -1322,26 +1559,26 @@ fn show_status(ui: &Ui) {
                  ui.c("1;36", &t.name),
                  if t.role == "server" { "server/Iran" } else { "client/Kharej" },
                  t.transport, t.port);
-        println!("    vaziyat: {}", if active { ui.c("1;32", "faal") } else { ui.c("1;31", "khamoosh") });
-        println!("    ravesh-e ejra: {}", if t.mode == "systemd" { "systemd (Restart=always)" } else { "pas-zamine (nohup)" });
+        println!("    Status: {}", if active { ui.c("1;32", "active") } else { ui.c("1;31", "stopped") });
+        println!("    Run mode: {}", if t.mode == "systemd" { "systemd (Restart=always)" } else { "background (nohup)" });
         if t.role == "server" {
             let listening = !tunnel_port_free(&t.transport, t.port);
-            println!("    port-e tunnel gush mide: {}", if listening { "are" } else { "kheyr" });
+            println!("    Tunnel port listening: {}", if listening { "yes" } else { "no" });
         }
         match established_connections(t) {
-            Some(n) => println!("    connection-haye faal (ss): {}", n),
-            None => println!("    connection-ha: na-moshakhas (ss peyda nashod)"),
+            Some(n) => println!("    Active connections (ss): {}", n),
+            None => println!("    Connections: unknown (ss not found)"),
         }
         match tunnel_traffic(t) {
-            Some((i, e)) => println!("    traffic (systemd IPAccounting): vorudi {} / khoruji {}",
+            Some((i, e)) => println!("    Traffic (systemd IPAccounting): in {} / out {}",
                                       human_bytes(i), human_bytes(e)),
-            None => println!("    traffic: na-moshakhas (faghat ba systemd va IPAccounting moshakhas mishe)"),
+            None => println!("    Traffic: unknown (only available with systemd and IPAccounting)"),
         }
         if !t.scheduled.is_empty() {
-            println!("    restart-e zamanbandi shode: har roz saat {}", t.scheduled);
+            println!("    Scheduled restart: every day at {}", t.scheduled);
         }
     }
-    ui.note("\nhealth check: service-haye systemd ba Restart=always khodkar dobare ejra mishan age tunnel biofte");
+    ui.note("\nHealth check: systemd services with Restart=always restart automatically if the tunnel drops");
 }
 fn remove_scheduled_restart(ui: &Ui, t: &Tunnel, quiet: bool) {
     if systemd_available() {
@@ -1359,17 +1596,17 @@ fn remove_scheduled_restart(ui: &Ui, t: &Tunnel, quiet: bool) {
         let _ = run_quiet(&cmd);
     }
     if !quiet {
-        ui.ok(&format!("restart-e zamanbandi shode-ye '{}' hazf shod", t.name));
+        ui.ok(&format!("Scheduled restart for '{}' removed", t.name));
     }
 }
-fn scheduled_restart_menu(ui: &Ui) {
-    ui.title("restart-e zamanbandi shode");
-    ui.note("masalan har shab saat 04:00 tunnel restart beshe ta taze bemune");
-    let Some(mut t) = pick_tunnel(ui, "baraye kodom tunnel?") else { return };
+fn scheduled_restart_menu(ui: &Ui, role: &str) {
+    ui.title("Scheduled restart");
+    ui.note("for example, restart the tunnel every night at 04:00 to keep it fresh");
+    let Some(mut t) = pick_tunnel(ui, "For which tunnel?", role) else { return };
     if !t.scheduled.is_empty() {
-        println!("alan faal-e: har roz saat {}", t.scheduled);
-        let options = [("taghir-e saat", ""), ("khamoosh kardan", "")];
-        let Some(idx) = ui.choose("chi kar konam?", &options, true) else { return };
+        println!("Currently active: every day at {}", t.scheduled);
+        let options = [("Change time", ""), ("Turn off", "")];
+        let Some(idx) = ui.choose("What would you like to do?", &options, true) else { return };
         if idx == 1 {
             remove_scheduled_restart(ui, &t, false);
             t.scheduled = String::new();
@@ -1378,12 +1615,12 @@ fn scheduled_restart_menu(ui: &Ui) {
         }
     }
     if !systemd_available() {
-        ui.err("restart-e zamanbandi shode systemd lazem dare va alan dar dastres nist");
+        ui.err("Scheduled restart requires systemd, which is not available right now");
         return;
     }
     let time = loop {
-        let Some(ans) = ui.ask("saat-e restart chi bashe? (mesal: 04:00)",
-                               "format HH:MM, 24 saati", Some("04:00")) else { return };
+        let Some(ans) = ui.ask("What time should the restart be? (example: 04:00)",
+                               "HH:MM format, 24-hour", Some("04:00")) else { return };
         let parts: Vec<&str> = ans.split(':').collect();
         if parts.len() == 2 {
             if let (Ok(h), Ok(m)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
@@ -1392,7 +1629,7 @@ fn scheduled_restart_menu(ui: &Ui) {
                 }
             }
         }
-        ui.err("saat motabar nist, mesal: 04:00");
+        ui.err("Invalid time, example: 04:00");
     };
     let dir = unit_dir();
     let _ = fs::create_dir_all(&dir);
@@ -1406,7 +1643,7 @@ fn scheduled_restart_menu(ui: &Ui) {
         t.name, time);
     if fs::write(dir.join(t.restart_unit_name()), restart_unit).is_err()
         || fs::write(dir.join(t.timer_name()), timer).is_err() {
-        ui.err("neveshtan-e timer nashod");
+        ui.err("Writing the timer failed");
         return;
     }
     let mut reload = systemctl_args();
@@ -1420,46 +1657,9 @@ fn scheduled_restart_menu(ui: &Ui) {
     if ok {
         t.scheduled = time.clone();
         let _ = t.save_meta();
-        ui.ok(&format!("restart-e zamanbandi shode faal shod: har roz saat {}", time));
+        ui.ok(&format!("Scheduled restart enabled: every day at {}", time));
     } else {
-        ui.err(&format!("faal kardan-e timer nashod: {}", out.lines().next().unwrap_or("")));
-    }
-}
-
-// ------------------------------------------------------------ protocol test
-fn protocol_test_menu(ui: &Ui) {
-    ui.title("test-e protocol-ha");
-    ui.note("har protocol joda test mishe, hodoodan 15 sanie har kodom, ping va sorat-esh moshakhas mishe");
-    let options = [
-        ("in server-e test-e (Iran)", "rooye server-e Iran ejra kon, port-ha khodkar baz mishan"),
-        ("client-e test-am (Kharej)", "link ro paste kon, hame-ye protocol-ha test mishan"),
-    ];
-    let Some(idx) = ui.choose("in server che naghshi dare?", &options, true) else { return };
-    if idx == 0 {
-        let Some(t) = pick_tunnel(ui, "az kodom tunnel-e server estefade konam?") else { return };
-        if t.role != "server" {
-            ui.err("in tunnel client-e, baraye test server ye tunnel-e server lazem-e");
-            return;
-        }
-        let Ok(mut cfg) = load_config(&t.config_path().display().to_string()) else {
-            ui.err("config khande nashod");
-            return;
-        };
-        apply_defaults(&mut cfg);
-        let Some(secs) = ask_int_range(ui, "test server chand sanie baz bemune?",
-            "bad az in modat khodkar baste mishe", 300, 10, 3600) else { return };
-        ui.note("test server shoroo shod; rooye client gozine-ye test ro bezan");
-        let _ = run_test_server(cfg.server, t.port, secs as u64, true);
-    } else {
-        let Some(link) = ui.ask("link-e backhaul:// ro paste kon", "", None) else { return };
-        let data = match parse_link(&link) {
-            Ok(d) => d,
-            Err(e) => { ui.err(&format!("link motabar nist: {}", e)); return; }
-        };
-        let Some(secs) = ask_int_range(ui, "har protocol chand sanie test beshe?",
-            "pishfarz 15 sanie", 15, 1, 120) else { return };
-        let base = split_host_port(&data.addr).map(|(_, p)| p).unwrap_or(3080);
-        let _ = run_protocol_test(&data, base, secs as f64, None, None);
+        ui.err(&format!("Enabling the timer failed: {}", out.lines().next().unwrap_or("")));
     }
 }
 
@@ -1469,55 +1669,55 @@ fn timestamp() -> String {
     let (d, mo, h, mi, s) = civil_from_unix(secs);
     format!("{:02}{:02}-{:02}{:02}{:02}", mo, d, h, mi, s)
 }
-fn backup_menu(ui: &Ui) {
-    ui.title("backup va restore");
+fn backup_menu(ui: &Ui, role: &str) {
+    ui.title("Backup and restore");
     let options = [
-        ("backup begir", "az hame-ye tunnel-ha va cert-ha ye file-e tar.gz misaze"),
-        ("restore kon", "az ye file-e backup tunnel-ha ro barmigardoone"),
+        ("Create backup", "creates a tar.gz file of all tunnels and certificates"),
+        ("Restore", "restores tunnels from a backup file"),
     ];
-    let Some(idx) = ui.choose("chi kar konam?", &options, true) else { return };
+    let Some(idx) = ui.choose("What would you like to do?", &options, true) else { return };
     let Some(tar) = which_tool("tar") else {
-        ui.err("tar peyda nashod, backup nemishe gereft");
+        ui.err("tar was not found; cannot create a backup");
         return;
     };
     if idx == 0 {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
         let default = format!("{}/backhaul-backup-{}.tar.gz", home, timestamp());
-        let Some(path) = ui.ask("backup koja save beshe?",
-                                "in file token-haye tunnel-ha ro dare, mahramane negah-esh dar",
+        let Some(path) = ui.ask("Where should the backup be saved?",
+                                "this file contains the tunnel tokens; keep it private",
                                 Some(&default)) else { return };
         if let Err(e) = ensure_dirs() { ui.err(&e); return; }
         let cmd: Vec<String> = vec![tar, "-czf".into(), path.clone(),
             "-C".into(), managed_dir().display().to_string(),
-            "tunnels".into(), "certs".into()];
+            "tunnels".into(), "certs".into(), "role.txt".into()];
         let (ok, out) = run_quiet(&cmd);
         if ok {
-            ui.ok(&format!("backup sakhte shod: {}", path));
+            ui.ok(&format!("Backup created: {}", path));
         } else {
-            ui.err(&format!("backup nashod: {}", out.lines().next().unwrap_or("")));
+            ui.err(&format!("Backup failed: {}", out.lines().next().unwrap_or("")));
         }
     } else {
-        let Some(path) = ui.ask("masir-e file-e backup chi-e?", "mesal: /root/backhaul-backup.tar.gz", None)
+        let Some(path) = ui.ask("What is the path to the backup file?", "example: /root/backhaul-backup.tar.gz", None)
             else { return };
         if !Path::new(&path).exists() {
-            ui.err("in file peyda nashod");
+            ui.err("This file was not found");
             return;
         }
-        let Some(yes) = ui.ask_yes_no("restore anjam beshe?",
-            "tunnel-haye ham-esm ba backup jaygozin mishan", false) else { return };
-        if !yes { ui.note("restore laghv shod"); return; }
+        let Some(yes) = ui.ask_yes_no("Proceed with the restore?",
+            "tunnels with the same name will be replaced by the backup", false) else { return };
+        if !yes { ui.note("Restore cancelled"); return; }
         if let Err(e) = ensure_dirs() { ui.err(&e); return; }
         let cmd: Vec<String> = vec![tar, "-xzf".into(), path.clone(),
             "-C".into(), managed_dir().display().to_string()];
         let (ok, out) = run_quiet(&cmd);
         if !ok {
-            ui.err(&format!("restore nashod: {}", out.lines().next().unwrap_or("")));
+            ui.err(&format!("Restore failed: {}", out.lines().next().unwrap_or("")));
             return;
         }
-        let tunnels = load_tunnels();
-        ui.ok(&format!("restore tamoom shod, {} tunnel bargardoonde shod", tunnels.len()));
-        let Some(start) = ui.ask_yes_no("hame-ye tunnel-ha ejra beshan?",
-            "service-haye systemd dobare sakhte mishan", true) else { return };
+        let tunnels = load_tunnels_role(role);
+        ui.ok(&format!("Restore complete; {} tunnel(s) on this side were restored", tunnels.len()));
+        let Some(start) = ui.ask_yes_no("Start all tunnels?",
+            "the systemd services will be recreated", true) else { return };
         if start {
             for mut t in tunnels {
                 match start_tunnel(ui, &t) {
@@ -1535,11 +1735,11 @@ fn version_newer(latest: &str, current: &str) -> bool {
         .map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
     parse(latest) > parse(current)
 }
-fn update_menu(ui: &Ui) {
-    ui.title("update-e script");
-    ui.note(&format!("version-e alan: {}", VERSION));
+fn update_menu(ui: &Ui, role: &str) {
+    ui.title("Update the script");
+    ui.note(&format!("Current version: {}", VERSION));
     let Some(curl) = which_tool("curl").or_else(|| which_tool("wget")) else {
-        ui.err("curl ya wget peyda nashod, update nemishe");
+        ui.err("curl or wget was not found; cannot update");
         return;
     };
     let fetch = |url: &str, out: Option<&str>| -> (bool, String) {
@@ -1553,31 +1753,31 @@ fn update_menu(ui: &Ui) {
             run_quiet(&cmd)
         }
     };
-    ui.note("daram version-e jadid ro az GitHub check mikonam...");
+    ui.note("Checking GitHub for the latest version...");
     let (ok, json) = fetch("https://api.github.com/repos/mhrdd47/backhaul-rust/releases/latest", None);
     if !ok {
-        ui.err("be GitHub vasl nashodam, internet ro check kon");
+        ui.err("Could not connect to GitHub; check your internet connection");
         return;
     }
     let latest = json.split("\"tag_name\"").nth(1)
         .and_then(|s| s.split('"').nth(1)).unwrap_or("").to_string();
     if latest.is_empty() {
-        ui.err("version-e jadid khande nashod");
+        ui.err("Could not read the latest version");
         return;
     }
-    println!("akharin version: {}", latest);
+    println!("Latest version: {}", latest);
     if !version_newer(&latest, VERSION) {
-        ui.ok("script-e to be-rooz-e, update-i nist");
+        ui.ok("Your script is up to date; no update available");
         return;
     }
-    let Some(yes) = ui.ask_yes_no(&format!("be {} update konam?", latest),
-        "binary-e jadid download mishe, checksum-esh check mishe, tunnel-ha restart mishan", true)
+    let Some(yes) = ui.ask_yes_no(&format!("Update to {}?", latest),
+        "the new binary will be downloaded, its checksum verified, and tunnels restarted", true)
         else { return };
     if !yes { return; }
     let arch = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
-        other => { ui.err(&format!("architecture-e {} poshtibani nemishe", other)); return; }
+        other => { ui.err(&format!("Architecture {} is not supported", other)); return; }
     };
     let asset = format!("backhaul-linux-{}", arch);
     let dir = match temp_dir_unique("update") { Ok(d) => d, Err(e) => { ui.err(&e); return; } };
@@ -1585,7 +1785,7 @@ fn update_menu(ui: &Ui) {
     let base = format!("https://github.com/mhrdd47/backhaul-rust/releases/download/{}", latest);
     let (ok, _) = fetch(&format!("{}/{}", base, asset), Some(&bin_path.display().to_string()));
     if !ok {
-        ui.err("download-e binary nashod");
+        ui.err("Downloading the binary failed");
         return;
     }
     // checksum verify
@@ -1600,18 +1800,18 @@ fn update_menu(ui: &Ui) {
             let (_, out) = run_quiet(&[sha, bin_path.display().to_string()]);
             let actual = out.split_whitespace().next().unwrap_or("").to_string();
             if !expected.is_empty() && expected != actual {
-                ui.err("checksum dorost nist, update laghv shod (file dast-kari shode?)");
+                ui.err("Checksum mismatch; update cancelled (was the file tampered with?)");
                 return;
             }
-            ui.ok("checksum taeed shod");
+            ui.ok("Checksum verified");
         }
     } else {
-        ui.note("checksums.txt too release nabood, bedoon-e checksum edame midam");
+        ui.note("checksums.txt was not in the release; continuing without a checksum");
     }
     let exe = exe_path();
     let new_path = exe.with_extension("new");
     if fs::copy(&bin_path, &new_path).is_err() {
-        ui.err(&format!("neveshtan rooye {} nashod (root hasti?)", new_path.display()));
+        ui.err(&format!("Writing to {} failed (are you root?)", new_path.display()));
         return;
     }
     #[cfg(unix)]
@@ -1620,139 +1820,171 @@ fn update_menu(ui: &Ui) {
         let _ = fs::set_permissions(&new_path, fs::Permissions::from_mode(0o755));
     }
     if fs::rename(&new_path, &exe).is_err() {
-        ui.err("jaygozin kardan-e binary nashod");
+        ui.err("Replacing the binary failed");
         return;
     }
-    ui.ok(&format!("update tamoom shod: {}", latest));
-    for mut t in load_tunnels() {
+    ui.ok(&format!("Update complete: {}", latest));
+    for mut t in load_tunnels_role(role) {
         if tunnel_active(&t) {
             restart_tunnel(ui, &mut t);
         }
     }
-    ui.note("baraye didan-e version-e jadid, menu ro bebandid va dobare baz konid");
+    ui.note("To see the new version, close the menu and open it again");
 }
 
 // ------------------------------------------------------------ uninstall + help
-fn uninstall_menu(ui: &Ui) {
-    ui.title("hazf-e kamel");
-    ui.note("hame-ye tunnel-ha, service-ha, config-ha va rule-haye firewall hazf mishan");
-    let Some(yes) = ui.ask_yes_no("motmaeni mikhay hame chi hazf beshe?", "", false) else { return };
-    if !yes { ui.note("laghv shod"); return; }
-    let Some(confirm) = ui.ask("baraye taeed benevis: HAZF", "", None) else { return };
-    if confirm != "HAZF" {
-        ui.note("taeed dorost nabood, chizi hazf nashod");
+fn uninstall_menu(ui: &Ui, role: &str) {
+    ui.title("Full uninstall");
+    ui.note(&format!("All tunnels on the {} side, their services, configs and firewall rules will be deleted (tunnels on the other side are untouched)", role_label(role)));
+    let Some(yes) = ui.ask_yes_no("Are you sure you want to delete everything?", "", false) else { return };
+    if !yes { ui.note("Cancelled"); return; }
+    let Some(confirm) = ui.ask("Type DELETE to confirm", "", None) else { return };
+    if confirm != "DELETE" {
+        ui.note("Confirmation did not match; nothing was deleted");
         return;
     }
-    for t in load_tunnels() {
+    for t in load_tunnels_role(role) {
         stop_tunnel(ui, &t, true);
         fw_close(ui, &t.fw_cleanup);
         remove_scheduled_restart(ui, &t, true);
         let _ = fs::remove_file(unit_dir().join(t.unit_name()));
+        let _ = fs::remove_file(t.config_path());
+        let _ = fs::remove_file(t.meta_path());
+        let _ = fs::remove_file(t.pid_path());
+        let _ = fs::remove_file(certs_dir().join(format!("{}.crt", t.name)));
+        let _ = fs::remove_file(certs_dir().join(format!("{}.key", t.name)));
     }
     if systemd_available() {
         let mut cmd = systemctl_args();
         cmd.push("daemon-reload".into());
         let _ = run_quiet(&cmd);
     }
-    let _ = fs::remove_dir_all(managed_dir());
-    ui.ok("hame-ye tunnel-ha va config-ha hazf shodan");
-    let Some(del_bin) = ui.ask_yes_no("khode binary-e backhaul ham hazf beshe?",
-        &format!("masir: {}", exe_path().display()), false) else { return };
+    // If no tunnels of either role remain, remove the whole managed
+    // dir; otherwise keep the other role's files untouched.
+    if load_tunnels().is_empty() {
+        let _ = fs::remove_dir_all(managed_dir());
+    }
+    ui.ok(&format!("All tunnels and configs on the {} side have been deleted", role_label(role)));
+    let Some(del_bin) = ui.ask_yes_no("Delete the backhaul binary itself too?",
+        &format!("path: {}", exe_path().display()), false) else { return };
     if del_bin {
         match fs::remove_file(exe_path()) {
-            Ok(()) => ui.ok("binary ham hazf shod, khodahafez!"),
-            Err(e) => ui.err(&format!("hazf-e binary nashod: {}", e)),
+            Ok(()) => ui.ok("The binary has been deleted too. Goodbye!"),
+            Err(e) => ui.err(&format!("Deleting the binary failed: {}", e)),
         }
     }
 }
 fn help_menu(ui: &Ui) {
-    ui.title("rahnama");
-    println!("Backhaul ye tunnel-e baraks-e: karbar be server-e Iran vasl mishe,
-traffic az tunnel mire be server-e Kharej ke service-e asli oonja-st.
+    ui.title("Help");
+    println!("Backhaul is a reverse tunnel: the user connects to the Iran server,
+and traffic travels through the tunnel to the Kharej server where the
+real service runs.
 
-Ghadam-ha:
-  1. Rooye Iran: az menu tunnel-e server besaz, link ro begir.
-  2. Rooye Kharej: az menu tunnel-e client besaz, link ro paste kon.
-  3. Tamoom-e. Service khodkar sakhte mishe va bad az restart-e
-     server ham khodkar miyad bala.
+Steps:
+  1. On Iran: create a server tunnel from the menu and copy the link.
+  2. On Kharej: create a client tunnel from the menu and paste the link.
+  3. Done. The service is created automatically and also starts
+     automatically after a server restart.
 
-Transport-ha:");
+Transports:");
     for (name, expl) in TRANSPORT_INFO {
         println!("  {:8} {}", name, expl);
     }
     println!("
-Dastoor-haye khate farman (bedoon-e menu):
-  backhaul                          menu (hamin safhe)
-  backhaul -c config.toml           ejra az config
-  backhaul -gen-token               token-e random
+Command-line commands (without the menu):
+  backhaul                          menu (asks Iran or Kharej first)
+  backhaul -c config.toml           run from a config file
+  backhaul -gen-token               random token
   backhaul -c server.toml -export-link -public-addr IP:3080
-  backhaul -link \"backhaul://...\"   client mostaghim az link
-  backhaul -test -link \"...\"        test-e protocol-ha
+  backhaul -link \"backhaul://...\"   client directly from a link
   backhaul -v                       version
 
-Nokte-haye amniati:
-  - Link token ro toosh dare, mesle password-e, public-esh nakon.
-  - Web UI (web_port) ramz nadare, faghat ba firewall roshan-esh kon.
-  - Port-e tunnel ro too firewall va security group-e abri baz kon.");
+Security notes:
+  - The link contains the token, like a password; do not make it public.
+  - The web UI (web_port) has no password; only enable it behind a firewall.
+  - Open the tunnel port in the firewall and the cloud security group.");
 }
 
 // ------------------------------------------------------------ main menu
 pub fn run_menu() {
     let ui = Ui::new();
     if let Err(e) = ensure_dirs() {
-        ui.err(&format!("sakht-e folder-e tanzimat nashod: {}", e));
-        ui.note("age root nisti, tanzimat too ~/.config/backhaul save mishan");
+        ui.err(&format!("Creating the settings folder failed: {}", e));
+        ui.note("If you are not root, settings are saved in ~/.config/backhaul");
     }
-    loop {
-        ui.banner();
-        let tunnels = load_tunnels();
-        let active = tunnels.iter().filter(|t| tunnel_active(t)).count();
-        println!("tunnel-ha: {} ({} faal)   folder-e tanzimat: {}",
-                 tunnels.len(), active, managed_dir().display());
-        let options = [
-            ("sakht-e tunnel-e jadid", "ba soal-javab, tozih kenar-e har tanzim"),
-            ("modiriyat-e tunnel-ha", "start/stop/restart/virayesh/log/hazf"),
-            ("vaziyat-e tunnel-ha", "faal ya khamoosh, connection, traffic"),
-            ("test-e protocol-ha", "ping va sorat-e har protocol"),
-            ("sakht-e token-e random", "ramz-e ghavi baraye tunnel"),
-            ("restart-e zamanbandi shode", "masalan har shab saat 04:00"),
-            ("backup va restore", "az hame-ye tunnel-ha backup begir"),
-            ("update-e script", "check va nasb-e version-e jadid az GitHub"),
-            ("rahnama", "tozih-e kamel-e kar ba script"),
-            ("hazf-e kamel", "pak kardan-e hame chi"),
-        ];
-        println!();
-        for (i, (label, expl)) in options.iter().enumerate() {
-            println!("  {}) {} - {}", i + 1, label, ui.c("2", expl));
-        }
-        println!("  0) khoruj");
-        let Some(ans) = ui.read_line("\nshomare ro vared kon: ") else { break };
-        match ans.parse::<usize>() {
-            Ok(0) => { println!("khodahafez Mehrdad!"); break; }
-            Ok(1) => create_tunnel_wizard(&ui),
-            Ok(2) => manage_tunnels(&ui),
-            Ok(3) => show_status(&ui),
-            Ok(4) => protocol_test_menu(&ui),
-            Ok(5) => {
-                ui.title("sakht-e token-e random");
-                if let Some(len) = ask_int_range(&ui, "tool-e token chand harf bashe?",
-                    "pishfarz 48 harf, beyn-e 16 ta 256", 48, 16, 256) {
-                    match gen_token(len as usize) {
-                        Ok(t) => {
-                            println!("token: {}", ui.c("1;32", &t));
-                            ui.note("in ro too config-e har do taraf paste kon");
+    // Role first, every run (previous choice shown, Enter keeps it).
+    'role_loop: loop {
+        let Some(role) = ask_role(&ui) else { break };
+        ensure_role_sample_files(&role);
+        let iran = role == "iran";
+        loop {
+            ui.banner();
+            let tunnels = load_tunnels_role(&role);
+            let active = tunnels.iter().filter(|t| tunnel_active(t)).count();
+            println!("Side: {}   Tunnels: {} ({} active)   Settings folder: {}",
+                     role_label(&role), tunnels.len(), active, managed_dir().display());
+            // (label, explanation) - Iran: server side, Kharej: client side
+            let mut options: Vec<(&str, &str)> = vec![
+                if iran {
+                    ("Create a new server tunnel", "guided questions with an explanation for each setting; gives you a link at the end")
+                } else {
+                    ("Create a new client tunnel", "paste the Iran server's link or enter settings manually")
+                },
+                ("Manage tunnels", "start/stop/restart/edit/logs/delete"),
+                ("Tunnel status", "active or stopped, connections, traffic"),
+            ];
+            if iran {
+                options.push(("Generate a random token", "a strong password for the tunnel"));
+            }
+            options.push(("Scheduled restart", "for example, every night at 04:00"));
+            options.push(("Backup and restore", "back up your tunnels"));
+            options.push(("Update the script", "check for and install the latest version from GitHub"));
+            options.push(("Help", "a full explanation of how to use the script"));
+            options.push(("Change side (Iran/Kharej)", "go back to the side question"));
+            options.push(("Full uninstall", "delete this side's tunnels"));
+            println!();
+            for (i, (label, expl)) in options.iter().enumerate() {
+                println!("  {}) {} - {}", i + 1, label, ui.c("2", expl));
+            }
+            println!("  0) Exit");
+            let Some(ans) = ui.read_line("\nEnter a number: ") else { break 'role_loop };
+            let Ok(n) = ans.parse::<usize>() else {
+                ui.err(&format!("Invalid number; enter a number between 0 and {}", options.len()));
+                continue;
+            };
+            if n == 0 { println!("Goodbye, Mehrdad!"); break 'role_loop; }
+            if n > options.len() {
+                ui.err(&format!("Invalid number; enter a number between 0 and {}", options.len()));
+                continue;
+            }
+            let label = options[n - 1].0;
+            match label {
+                "Create a new server tunnel" | "Create a new client tunnel" =>
+                    create_tunnel_wizard(&ui, &role),
+                "Manage tunnels" => manage_tunnels(&ui, &role),
+                "Tunnel status" => show_status(&ui, &role),
+                "Generate a random token" => {
+                    ui.title("Generate a random token");
+                    if let Some(len) = ask_int_range(&ui, "How many characters should the token be?",
+                        "default 48 characters, between 16 and 256", 48, 16, 256) {
+                        match gen_token(len as usize) {
+                            Ok(t) => {
+                                println!("token: {}", ui.c("1;32", &t));
+                                ui.note("paste this into both sides' configs");
+                            }
+                            Err(e) => ui.err(&e),
                         }
-                        Err(e) => ui.err(&e),
                     }
                 }
+                "Scheduled restart" => scheduled_restart_menu(&ui, &role),
+                "Backup and restore" => backup_menu(&ui, &role),
+                "Update the script" => update_menu(&ui, &role),
+                "Help" => help_menu(&ui),
+                "Change side (Iran/Kharej)" => continue 'role_loop,
+                "Full uninstall" => uninstall_menu(&ui, &role),
+                _ => {}
             }
-            Ok(6) => scheduled_restart_menu(&ui),
-            Ok(7) => backup_menu(&ui),
-            Ok(8) => update_menu(&ui),
-            Ok(9) => help_menu(&ui),
-            Ok(10) => uninstall_menu(&ui),
-            _ => { ui.err("shomare motabar nist, ye adad beyn-e 0 ta 10 vared kon"); continue; }
+            ui.pause();
         }
-        ui.pause();
     }
 }

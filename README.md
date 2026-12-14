@@ -1,9 +1,9 @@
 # Backhaul — Rust reimplementation
 
 A Rust reimplementation of [Musixal/Backhaul](https://github.com/Musixal/Backhaul)
-(v0.8.1), the reverse-tunneling tool for NAT/firewall traversal. It is a
+(v0.9.0), the reverse-tunneling tool for NAT/firewall traversal. It is a
 **single Rust binary** (`src/main.rs` core, `src/menu.rs` interactive
-menu, `src/qr.rs` QR encoder) with **zero external crates** — it builds offline with a stock Rust toolchain. TLS
+menu) with **zero external crates** — it builds offline with a stock Rust toolchain. TLS
 for `wss`/`wssmux` is provided by `dlopen`-ing the system OpenSSL
 (`libssl.so.3`) at runtime, so the binary still runs for the other
 transports on machines without OpenSSL.
@@ -26,29 +26,40 @@ automatically falls back to downloading the
 [source tarball](https://github.com/mhrdd47/backhaul-rust/archive/refs/heads/main.tar.gz),
 installing Rust via rustup if needed, and building from source.
 Either way it installs the binary to `/usr/local/bin/backhaul`
-(or `~/.local/bin` without root), downloads the example config
-files into the current directory (without overwriting existing
-ones), and prints the next steps.
+(or `~/.local/bin` without root) and prints the next steps. The
+installer asks whether the server is **Iran** or **Kharej** (or reads
+`BACKHAUL_ROLE=iran|kharej`) and downloads **only that side's**
+sample configs into the current directory — `config-server*.toml`
+for Iran, `config-client*.toml` for Kharej, never the other side's
+files and never overwriting existing ones. If no role can be asked
+(no terminal), sample configs are skipped; the menu creates what it
+needs. The chosen role is remembered in `role.txt` in the config
+directory.
 
 If the release provides a `checksums.txt` asset, the installer
 verifies the downloaded binary's SHA-256 against it and aborts on
 mismatch; if no checksums file is present it warns and continues.
 
-## Interactive menu (Finglish TUI, new in v0.8.0)
+## Interactive menu (English TUI)
 
-Run `backhaul` with **no arguments** on a terminal and a full
-interactive menu opens (menu language is Finglish — Persian in Latin
-script). Everything can be configured from the menu with Q&A prompts
-and an explanation beside every setting; all CLI flags below keep
-working unchanged, and with no TTY the program prints help instead
-of opening the menu.
+Run `backhaul` with **no arguments** on a terminal. It first asks
+whether this server is **Iran** (server/entry side) or **Kharej**
+(client/service side) — every run, showing the previously saved
+choice (press Enter to keep it) — then opens that side's menu in
+English. The Iran menu only creates/manages server tunnels; the
+Kharej menu only client tunnels; the other side's tunnels and files
+are left untouched, and a menu option switches side. Everything can
+be configured from the menu with Q&A prompts and an explanation
+beside every setting; all CLI flags below keep working unchanged,
+and with no TTY the program prints help instead of opening the menu.
 
 Menu features:
 
-- **Create tunnel** wizard: role (server/Iran entry side vs
-  client/Kharej service side), custom tunnel name, transport picker
+- **Create tunnel** wizard: custom tunnel name, transport picker
   (all 8 transports, each explained), tunnel port with free-port
-  check, random or manual token, forwarded ports with validation,
+  check, random or manual token, forwarded ports entered
+  comma-separated (e.g. `444,443,8080`, `8443=443,53/udp`) with
+  validation,
   optional advanced settings (heartbeat, mux_con/connection_pool,
   nodelay, accept_udp, web_port, log level), automatic self-signed
   TLS cert for `wss`/`wssmux`, client import by pasting a
@@ -60,14 +71,15 @@ Menu features:
   `~/.config/backhaul/` (override: `BACKHAUL_HOME`).
 - **Automatic firewall opening** for server tunnels
   (ufw/firewalld/iptables/nftables), removed again on delete.
-- Server creation shows the `backhaul://` link **and a QR code** of
-  it in the terminal (built-in QR encoder, zero crates).
+- Server creation shows the `backhaul://` link as text to copy to
+  the Kharej side.
 - **Manage tunnels**: list, start/stop/restart, edit
-  (port/transport/token/ports via Q&A), logs, show link+QR, delete.
+  (port/transport/token/ports via Q&A), logs, show link again,
+  delete.
 - **Status**: active or not, listening port, established
   connections (`ss`), traffic via systemd `IPAccounting` when
   available (labelled honestly when not).
-- **Protocol test**, **random token**, **scheduled daily restart**
+- **Random token** (Iran menu), **scheduled daily restart**
   (systemd timer, Q&A for the time), **backup/restore** of all
   tunnels to/from a `tar.gz`, **self-update** from GitHub Releases
   with checksum verification, internal **help**, and **full
@@ -183,71 +195,6 @@ host without a port gets the server bind port appended.
 > anyone who has the link can connect. If the server IP/port or token
 > changes, export a fresh link.
 
-## Protocol connection test (Rust-version addition)
-
-Find out which transport actually works best between your server and
-client. Each protocol is tested **separately**, about **15 seconds per
-protocol** by default (~2 minutes for all 8): connect, ping (RTT),
-upload and download throughput through the real tunnel, and packet
-loss for UDP-based transports. Results are printed as a table sorted
-by an overall score (70% speed, 20% ping, 10% loss) with a
-recommendation.
-
-```bash
-# 1. on the server (uses token/TLS settings from your server config):
-./backhaul -c config-server.toml -test-server
-
-# 2. on the client, using the exported link:
-./backhaul -test -link "backhaul://eyJ..."
-# optional: also write a client config using the best protocol
-./backhaul -test -link "backhaul://eyJ..." -test-write-config config-client.toml
-```
-
-How it works / port layout (base port `B` = server bind port / link
-port, protocol index `i` = 0..7 in the order tcp, tcpmux, ws, wss,
-wsmux, wssmux, udp, udpmux):
-
-| purpose | port |
-|---|---|
-| tunnel (client connects here) | `B + i` |
-| forwarded test port (on server) | `B + 100 + i` |
-| test endpoint (on client machine, localhost) | `B + 200 + i` |
-
-The test server starts one real server instance per transport with a
-single forwarded port pointing at the client's local test endpoint, so
-test traffic traverses the genuine transport code path end to end:
-test client -> server forwarded port -> tunnel -> test client process
--> local endpoint. Only clients with the correct token can use the
-test tunnels. `wss`/`wssmux` are skipped (and reported as such) when
-the server config has no `tls_cert`/`tls_key`. The test server
-auto-closes after 300 s (`-test-server-seconds N`) or on Ctrl-C.
-SMUX buffers are raised during the test (stream buffer >= 1 MiB,
-receive buffer >= 16 MiB) so sustained throughput is not capped by
-small defaults. Other flags: `-test-seconds N` (per protocol, default
-15), `-test-base-port N`, `-test-protocol <name>` (test just one).
-
-### Firewall: the test server opens the ports itself
-
-By default the test server **automatically opens the needed test
-ports in the host firewall** and **removes the rules again when it
-exits or times out**. It detects, in order: **ufw** (if active),
-**firewalld** (if running), **iptables**, then **nftables** (using a
-self-contained `inet backhaul_test` table that is deleted afterwards).
-Every rule command is logged. Tunnel ports are TCP for
-tcp/tcpmux/ws/wss/wsmux/wssmux, TCP+UDP for `udp` (TCP control + UDP
-tunnel), UDP for `udpmux`; forwarded test ports are TCP, plus UDP for
-`udp`/`udpmux`. This needs root; if it is not root, no firewall tool
-is found, or the tool fails, it prints a clear warning listing the
-exact TCP/UDP ports to open manually and keeps running. Use
-`-no-open-firewall` to disable automatic opening
-(`-open-firewall` is the default). Note this only manages the host
-firewall — a cloud security group / provider firewall in front of the
-server still has to allow the same ports.
-
-Results are a snapshot: ISP throttling and load vary over time, and
-the "best" protocol by score may not be best for every use (e.g.
-lowest ping vs highest throughput — the table shows both).
-
 ## Configuration
 
 Same TOML schema and defaults as the original. Full commented
@@ -304,6 +251,9 @@ ports = [
   "127.0.0.2:443=5201",         # bind specific local IP
   "443=1.1.1.1:5201",
   "127.0.0.2:443=1.1.1.1:5201",
+  "53/udp",                     # UDP-only forwarded port
+  "443/tcp",                    # TCP-only forwarded port
+  "8080=80/udp",                # mapping with protocol suffix
 ]
 ```
 
@@ -358,12 +308,11 @@ WantedBy=multi-user.target
 
 - `pprof` is accepted in config but not implemented (a warning is
   logged; the original serves it on ports 6060/6061).
-- The protocol test's automatic firewall opening (ufw/firewalld/
-  iptables/nftables, with rule removal on exit) is implemented and
-  its detection/logging/rollback paths are exercised, but live rule
-  insertion/removal could not be verified in the restricted
+- The menu's automatic firewall opening (ufw/firewalld/
+  iptables/nftables) could not be live-verified in the restricted
   development VM — verify it once on your real server. Cloud
-  security groups still need the test ports opened manually.
+  security groups still need the tunnel/forwarded ports opened
+  manually.
 
 - `wss`/`wssmux` need system OpenSSL (`libssl.so.3`/`libssl.so`) at
   runtime; without it those transports fail with a clear error and the
@@ -385,8 +334,8 @@ WantedBy=multi-user.target
 - `udpmux` has no congestion control beyond its fixed window (with
   ACK coalescing and duplicate-ACK fast retransmit) and is not
   interoperable with the Go version (it doesn't exist there).
-- The `backhaul://` config link and the protocol test are
-  Rust-version additions; the Go version cannot use them.
+- The `backhaul://` config link is a Rust-version addition; the Go
+  version cannot use it.
 
 ## License
 

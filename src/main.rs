@@ -28,7 +28,6 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod menu;
-mod qr;
 
 // ---------------------------------------------------------------- signals
 pub const SG_HB: u8 = 0;
@@ -415,6 +414,7 @@ pub struct PortMapping {
     pub local_addr: String, // "ip:port" or ":port"
     pub local_port: u16,
     pub remote_addr: String, // verbatim target: "port" or "host:port"
+    pub proto: Option<String>, // Some("tcp")/Some("udp") from /tcp or /udp suffix
 }
 fn valid_port(p: i64) -> bool { (1..=65535).contains(&p) }
 fn parse_range(s: &str) -> Option<(u16, u16)> {
@@ -430,8 +430,20 @@ fn parse_range(s: &str) -> Option<(u16, u16)> {
 pub fn parse_port_mappings(ports: &[String]) -> Result<Vec<PortMapping>, String> {
     let mut out = Vec::new();
     for raw in ports {
-        let entry = raw.trim();
-        if entry.is_empty() { continue; }
+        let raw_entry = raw.trim();
+        if raw_entry.is_empty() { continue; }
+        // Optional protocol suffix: "53/udp", "443/tcp", "8080=80/udp"
+        let (entry_owned, proto) = match raw_entry.rsplit_once('/') {
+            Some((base, suffix)) if !base.is_empty() => {
+                match suffix.trim().to_ascii_lowercase().as_str() {
+                    "tcp" => (base.trim().to_string(), Some("tcp".to_string())),
+                    "udp" => (base.trim().to_string(), Some("udp".to_string())),
+                    _ => return Err(format!("invalid port format (suffix must be /tcp or /udp): {}", raw_entry)),
+                }
+            }
+            _ => (raw_entry.to_string(), None),
+        };
+        let entry: &str = &entry_owned;
         let (local, remote_opt) = match entry.split_once('=') {
             Some((l, r)) => (l.trim(), Some(r.trim().to_string())),
             None => (entry, None),
@@ -452,7 +464,7 @@ pub fn parse_port_mappings(ports: &[String]) -> Result<Vec<PortMapping>, String>
         if let Some((start, end)) = parse_range(&local_part) {
             for port in start..=end {
                 let remote_addr = remote.clone().unwrap_or_else(|| port.to_string());
-                out.push(PortMapping { local_addr: format!(":{}", port), local_port: port, remote_addr });
+                out.push(PortMapping { local_addr: format!(":{}", port), local_port: port, remote_addr, proto: proto.clone() });
             }
             continue;
         }
@@ -468,10 +480,10 @@ pub fn parse_port_mappings(ports: &[String]) -> Result<Vec<PortMapping>, String>
             if !valid_port(p) || ip.is_empty() { return Err(format!("invalid port format: {}", entry)); }
             (local_part.clone(), p as u16)
         } else {
-            return Err(format!("invalid port mapping format: {}", entry));
+            return Err(format!("invalid port format: {}", entry));
         };
         let remote_addr = remote.unwrap_or_else(|| local_port.to_string());
-        out.push(PortMapping { local_addr, local_port, remote_addr });
+        out.push(PortMapping { local_addr, local_port, remote_addr, proto });
     }
     Ok(out)
 }
@@ -2213,17 +2225,24 @@ fn start_udp_port_listener(ctx: Arc<ServerCtx>, mapping: PortMapping, native: bo
 fn start_port_listeners(ctx: &Arc<ServerCtx>) -> Result<(), String> {
     let mappings = parse_port_mappings(&ctx.cfg.ports)?;
     for m in mappings {
-        match ctx.transport {
-            Transport::Udp => start_udp_port_listener(ctx.clone(), m, true),
-            Transport::UdpMux => {
-                start_tcp_port_listener(ctx.clone(), m.clone());
-                start_udp_port_listener(ctx.clone(), m, true);
+        match m.proto.as_deref() {
+            Some("udp") => {
+                let native = matches!(ctx.transport, Transport::Udp | Transport::UdpMux);
+                start_udp_port_listener(ctx.clone(), m, native);
             }
-            Transport::Tcp if ctx.cfg.accept_udp => {
-                start_tcp_port_listener(ctx.clone(), m.clone());
-                start_udp_port_listener(ctx.clone(), m, false);
-            }
-            _ => start_tcp_port_listener(ctx.clone(), m),
+            Some("tcp") => start_tcp_port_listener(ctx.clone(), m),
+            _ => match ctx.transport {
+                Transport::Udp => start_udp_port_listener(ctx.clone(), m, true),
+                Transport::UdpMux => {
+                    start_tcp_port_listener(ctx.clone(), m.clone());
+                    start_udp_port_listener(ctx.clone(), m, true);
+                }
+                Transport::Tcp if ctx.cfg.accept_udp => {
+                    start_tcp_port_listener(ctx.clone(), m.clone());
+                    start_udp_port_listener(ctx.clone(), m, false);
+                }
+                _ => start_tcp_port_listener(ctx.clone(), m),
+            },
         }
         thread::sleep(Duration::from_millis(1));
     }
@@ -3771,10 +3790,9 @@ skip_optz = true\n",
 }
 
 
-// ---------------------------------------------------------------- firewall (test-server mode)
-// In test-server mode the script opens the test ports itself (user
-// request), detecting ufw -> firewalld -> iptables -> nftables, logs
-// every rule it adds, and removes them again on exit/timeout.
+// ---------------------------------------------------------------- helpers (menu firewall / system)
+// Shared helpers: tool lookup, root check, command runner, port-range
+// consolidation (menu firewall opening uses these).
 fn which_tool(name: &str) -> Option<String> {
     if let Ok(path) = std::env::var("PATH") {
         for dir in path.split(':') {
@@ -3814,835 +3832,21 @@ fn consolidate_ranges(mut ports: Vec<u16>) -> Vec<(u16, u16)> {
     out
 }
 
-struct FirewallGuard {
-    tool: String,
-    cleanup: Vec<Vec<String>>,
-    opened: bool,
-}
-impl FirewallGuard {
-    fn close(&mut self) {
-        if self.cleanup.is_empty() { return; }
-        println!("[firewall] removing test rules added via {} ...", self.tool);
-        for cmd in self.cleanup.drain(..).rev() {
-            println!("[firewall] $ {}", cmd.join(" "));
-            let (ok, out) = run_cmd(&cmd);
-            if !ok && !out.is_empty() {
-                eprintln!("[firewall] warning: cleanup command failed: {}", out.lines().next().unwrap_or(""));
-            }
-        }
-        println!("[firewall] test ports closed again.");
-    }
-}
-impl Drop for FirewallGuard {
-    fn drop(&mut self) { self.close(); }
-}
-
-fn fw_attempt(tool: &str, bin: &str, tcp: &[(u16, u16)], udp: &[(u16, u16)])
-    -> Result<FirewallGuard, String>
-{
-    let mut adds: Vec<Vec<String>> = Vec::new();
-    let mut cleanup: Vec<Vec<String>> = Vec::new();
-    let rng = |a: u16, b: u16, sep: &str| if a == b { a.to_string() } else { format!("{}{}{}", a, sep, b) };
-    match tool {
-        "ufw" => {
-            for (proto, ranges) in [("tcp", tcp), ("udp", udp)] {
-                for &(a, b) in ranges {
-                    let spec = format!("{}/{}", rng(a, b, ":"), proto);
-                    adds.push(vec![bin.into(), "allow".into(), spec.clone(),
-                                   "comment".into(), "backhaul-test".into()]);
-                    cleanup.push(vec![bin.into(), "delete".into(), "allow".into(), spec]);
-                }
-            }
-        }
-        "firewalld" => {
-            for (proto, ranges) in [("tcp", tcp), ("udp", udp)] {
-                for &(a, b) in ranges {
-                    let spec = format!("--add-port={}/{}", rng(a, b, "-"), proto);
-                    let del = format!("--remove-port={}/{}", rng(a, b, "-"), proto);
-                    adds.push(vec![bin.into(), spec]);
-                    cleanup.push(vec![bin.into(), del]);
-                }
-            }
-        }
-        "iptables" => {
-            for (proto, ranges) in [("tcp", tcp), ("udp", udp)] {
-                for &(a, b) in ranges {
-                    let dport = rng(a, b, ":");
-                    let rule: Vec<String> = vec!["INPUT".into(), "-p".into(), proto.into(),
-                        "--dport".into(), dport, "-m".into(), "comment".into(),
-                        "--comment".into(), "backhaul-test".into(), "-j".into(), "ACCEPT".into()];
-                    let mut add = vec![bin.into(), "-I".into()];
-                    add.extend(rule.iter().cloned());
-                    let mut del = vec![bin.into(), "-D".into()];
-                    del.extend(rule);
-                    adds.push(add);
-                    cleanup.push(del);
-                }
-            }
-        }
-        "nftables" => {
-            // Self-contained table so cleanup is one delete and no
-            // existing ruleset is touched.
-            adds.push(vec![bin.into(), "add".into(), "table".into(), "inet".into(), "backhaul_test".into()]);
-            adds.push(vec![bin.into(), "add".into(), "chain".into(), "inet".into(), "backhaul_test".into(),
-                           "input".into(), "{".into(), "type".into(), "filter".into(), "hook".into(),
-                           "input".into(), "priority".into(), "-10".into(), ";".into(),
-                           "policy".into(), "accept".into(), ";".into(), "}".into()]);
-            for (proto, ranges) in [("tcp", tcp), ("udp", udp)] {
-                if ranges.is_empty() { continue; }
-                let set = ranges.iter().map(|&(a, b)| rng(a, b, "-")).collect::<Vec<_>>().join(", ");
-                adds.push(vec![bin.into(), "add".into(), "rule".into(), "inet".into(),
-                               "backhaul_test".into(), "input".into(), proto.into(), "dport".into(),
-                               "{".into(), set, "}".into(), "accept".into()]);
-            }
-            cleanup.push(vec![bin.into(), "delete".into(), "table".into(), "inet".into(), "backhaul_test".into()]);
-        }
-        _ => return Err(format!("unknown firewall tool {}", tool)),
-    }
-    let mut done: Vec<Vec<String>> = Vec::new();
-    for cmd in &adds {
-        println!("[firewall] $ {}", cmd.join(" "));
-        let (ok, out) = run_cmd(cmd);
-        if !ok {
-            // roll back what we already added
-            let mut guard = FirewallGuard { tool: tool.into(),
-                cleanup: cleanup[..done.len().min(cleanup.len())].to_vec(), opened: false };
-            if tool == "nftables" && !done.is_empty() {
-                guard.cleanup = vec![vec![bin.into(), "delete".into(), "table".into(),
-                                           "inet".into(), "backhaul_test".into()]];
-            }
-            guard.close();
-            return Err(format!("{} failed: {}", cmd.join(" "),
-                               out.lines().next().unwrap_or("unknown error")));
-        }
-        done.push(cmd.clone());
-    }
-    Ok(FirewallGuard { tool: tool.into(), cleanup, opened: true })
-}
-
-fn open_firewall_ports(tcp_ports: &[u16], udp_ports: &[u16]) -> FirewallGuard {
-    let tcp = consolidate_ranges(tcp_ports.to_vec());
-    let udp = consolidate_ranges(udp_ports.to_vec());
-    let fmt = |rs: &[(u16, u16)]| rs.iter()
-        .map(|&(a, b)| if a == b { a.to_string() } else { format!("{}-{}", a, b) })
-        .collect::<Vec<_>>().join(", ");
-    println!("[firewall] test ports to open: TCP [{}]  UDP [{}]", fmt(&tcp), fmt(&udp));
-    if !is_root() {
-        eprintln!("[firewall] WARNING: not running as root, cannot open firewall ports automatically.");
-        eprintln!("[firewall] Please open these ports manually: TCP [{}]  UDP [{}]", fmt(&tcp), fmt(&udp));
-        return FirewallGuard { tool: "none".into(), cleanup: vec![], opened: false };
-    }
-    // detect in preference order: ufw (active), firewalld (running),
-    // iptables, nftables
-    let mut candidates: Vec<(&str, String)> = Vec::new();
-    if let Some(bin) = which_tool("ufw") {
-        let (_, out) = run_cmd(&[bin.clone(), "status".into()]);
-        if out.contains("Status: active") { candidates.push(("ufw", bin)); }
-        else { println!("[firewall] ufw found but not active, skipping it"); }
-    }
-    if let Some(bin) = which_tool("firewall-cmd") {
-        let (ok, out) = run_cmd(&[bin.clone(), "--state".into()]);
-        if ok && out.contains("running") { candidates.push(("firewalld", bin)); }
-        else { println!("[firewall] firewalld found but not running, skipping it"); }
-    }
-    if let Some(bin) = which_tool("iptables") { candidates.push(("iptables", bin)); }
-    if let Some(bin) = which_tool("nft") { candidates.push(("nftables", bin)); }
-    if candidates.is_empty() {
-        eprintln!("[firewall] WARNING: no firewall tool found (ufw/firewalld/iptables/nftables).");
-        eprintln!("[firewall] Please open these ports manually: TCP [{}]  UDP [{}]", fmt(&tcp), fmt(&udp));
-        return FirewallGuard { tool: "none".into(), cleanup: vec![], opened: false };
-    }
-    for (tool, bin) in candidates {
-        println!("[firewall] opening test ports via {} ...", tool);
-        match fw_attempt(tool, &bin, &tcp, &udp) {
-            Ok(guard) => {
-                println!("[firewall] test ports opened via {}; they will be closed when the test server exits.", tool);
-                return guard;
-            }
-            Err(e) => eprintln!("[firewall] {} did not work ({}), trying next tool...", tool, e),
-        }
-    }
-    eprintln!("[firewall] WARNING: could not open firewall ports with any available tool.");
-    eprintln!("[firewall] Please open these ports manually: TCP [{}]  UDP [{}]", fmt(&tcp), fmt(&udp));
-    FirewallGuard { tool: "none".into(), cleanup: vec![], opened: false }
-}
-
-// ---------------------------------------------------------------- protocol test
-const TEST_TRANSPORTS: [Transport; 8] = [
-    Transport::Tcp, Transport::TcpMux, Transport::Ws, Transport::Wss,
-    Transport::WsMux, Transport::WssMux, Transport::Udp, Transport::UdpMux,
-];
-// Port layout from base port B, transport index i (0..8):
-//   tunnel port    B + i        (client connects here)
-//   forwarded port B + 100 + i  (test traffic enters here, on server)
-//   echo target    B + 200 + i  (test endpoint, on client machine)
-fn test_ports(base: u16, i: usize) -> (u16, u16, u16) {
-    (base + i as u16, base + 100 + i as u16, base + 200 + i as u16)
-}
-fn validate_test_base(base: u16) -> Result<(), String> {
-    if base < 1 || base as u32 + 207 > 65535 {
-        return Err(format!("test base port {} is too high: need base+207 <= 65535 (use a base <= 65328)", base));
-    }
-    Ok(())
-}
 fn temp_dir_unique(tag: &str) -> Result<std::path::PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("backhaul-{}-{}-{}", tag, std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()));
     fs::create_dir_all(&dir).map_err(|e| format!("create temp dir: {}", e))?;
     Ok(dir)
 }
-fn spawn_self_config(cfg_text: &str, dir: &std::path::Path, name: &str)
-    -> Result<std::process::Child, String>
-{
-    let cfg_path = dir.join(format!("{}.toml", name));
-    fs::write(&cfg_path, cfg_text).map_err(|e| format!("write {}: {}", cfg_path.display(), e))?;
-    let log_path = dir.join(format!("{}.log", name));
-    let log = fs::File::create(&log_path).map_err(|e| format!("create log: {}", e))?;
-    let log2 = log.try_clone().map_err(|e| e.to_string())?;
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
-    std::process::Command::new(exe)
-        .arg("-c").arg(&cfg_path)
-        .stdout(std::process::Stdio::from(log))
-        .stderr(std::process::Stdio::from(log2))
-        .spawn()
-        .map_err(|e| format!("spawn {}: {}", name, e))
-}
-fn kill_child(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn run_test_server(cfg: ServerConfig, base: u16, seconds: u64, open_fw: bool) -> i32 {
-    if let Err(e) = validate_test_base(base) { eprintln!("error: {}", e); return 2; }
-    let bind_host = split_host_port(&cfg.bind_addr).map(|(h, _)| h).unwrap_or_else(|_| "0.0.0.0".into());
-    let dir = match temp_dir_unique("test-server") { Ok(d) => d, Err(e) => { eprintln!("error: {}", e); return 1; } };
-    println!("Backhaul protocol TEST SERVER");
-    println!("Base port: {}   (test auto-closes after {}s, Ctrl-C to stop earlier)", base, seconds);
-    println!("Only clients with the correct token can use the test tunnels.");
-    let mut children: Vec<(Transport, std::process::Child)> = Vec::new();
-    let mut tcp_ports: Vec<u16> = Vec::new();
-    let mut udp_ports: Vec<u16> = Vec::new();
-    for (i, t) in TEST_TRANSPORTS.iter().enumerate() {
-        let (tunnel, fwd, echo) = test_ports(base, i);
-        if t.is_secure() && (cfg.tls_cert.is_empty() || cfg.tls_key.is_empty()
-            || !std::path::Path::new(&cfg.tls_cert).exists()
-            || !std::path::Path::new(&cfg.tls_key).exists()) {
-            println!("  {:8} SKIPPED (no tls_cert/tls_key in server config)", t.name());
-            continue;
-        }
-        let text = format!(
-"[server]\nbind_addr = \"{}\"\ntransport = \"{}\"\ntoken = \"{}\"\naccept_udp = {}\n\
-keepalive_period = 5\nheartbeat = 5\nnodelay = true\nchannel_size = 2048\nmux_con = 64\n\
-mux_version = {}\nmux_framesize = {}\nmux_recievebuffer = {}\nmux_streambuffer = {}\n\
-sniffer = false\nweb_port = 0\nlog_level = \"warn\"\nskip_optz = true\n\
-tls_cert = \"{}\"\ntls_key = \"{}\"\nports = [\"{}={}\"]\n",
-            toml_escape(&join_host_port(&bind_host, tunnel)), t.name(), toml_escape(&cfg.token),
-            *t == Transport::Tcp, cfg.mux_version, cfg.mux_framesize,
-            cfg.mux_recievebuffer.max(16 * 1024 * 1024), cfg.mux_streambuffer.max(1024 * 1024),
-            toml_escape(&cfg.tls_cert), toml_escape(&cfg.tls_key), fwd, echo);
-        match spawn_self_config(&text, &dir, &format!("server-{}", t.name())) {
-            Ok(child) => {
-                // tunnel port protocol(s)
-                match t {
-                    Transport::Udp => { tcp_ports.push(tunnel); udp_ports.push(tunnel); }
-                    Transport::UdpMux => udp_ports.push(tunnel),
-                    _ => tcp_ports.push(tunnel),
-                }
-                // forwarded port protocol(s)
-                match t {
-                    Transport::Udp => udp_ports.push(fwd),
-                    Transport::UdpMux => { tcp_ports.push(fwd); udp_ports.push(fwd); }
-                    _ => tcp_ports.push(fwd),
-                }
-                println!("  {:8} tunnel {}:{}  forwarded port {}", t.name(),
-                         if *t == Transport::UdpMux { "udp" } else { "tcp" }, tunnel, fwd);
-                children.push((*t, child));
-            }
-            Err(e) => eprintln!("  {:8} FAILED to start: {}", t.name(), e),
-        }
-    }
-    if children.is_empty() {
-        eprintln!("error: no test transport could be started");
-        let _ = fs::remove_dir_all(&dir);
-        return 1;
-    }
-    thread::sleep(Duration::from_millis(800));
-    let mut alive = 0;
-    for (t, child) in children.iter_mut() {
-        match child.try_wait() {
-            Ok(Some(status)) => eprintln!("  {:8} exited early ({}) - see logs in {}", t.name(), status, dir.display()),
-            _ => alive += 1,
-        }
-    }
-    if alive == 0 {
-        eprintln!("error: all test servers exited early; logs in {}", dir.display());
-        for (_, c) in children.iter_mut() { kill_child(c); }
-        let _ = fs::remove_dir_all(&dir);
-        return 1;
-    }
-    let mut fw = if open_fw {
-        open_firewall_ports(&tcp_ports, &udp_ports)
-    } else {
-        println!("[firewall] -no-open-firewall given: NOT opening ports. Open them manually:");
-        println!("[firewall]   TCP ports: {:?}", consolidate_ranges(tcp_ports.clone()));
-        println!("[firewall]   UDP ports: {:?}", consolidate_ranges(udp_ports.clone()));
-        FirewallGuard { tool: "disabled".into(), cleanup: vec![], opened: false }
-    };
-    if open_fw && !fw.opened {
-        eprintln!("[firewall] WARNING: ports were NOT opened automatically; the test may fail for blocked protocols.");
-    }
-    println!("\nTest server ready. On the client run:");
-    println!("  ./backhaul -test -link \"backhaul://...\"");
-    println!("(export the link first with: ./backhaul -c <server-config> -export-link -public-addr <your-ip-or-domain>:{})", base);
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    while Instant::now() < deadline && !SHUTDOWN.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(250));
-    }
-    println!("\nTest server stopping, closing test tunnels...");
-    for (_, c) in children.iter_mut() { kill_child(c); }
-    fw.close();
-    let _ = fs::remove_dir_all(&dir);
-    println!("Test server stopped.");
-    0
-}
-
-
-// ---- test endpoint (runs on the client machine; test traffic goes
-// client -> server forwarded port -> tunnel -> client -> endpoint,
-// so it traverses the real transport code path end to end)
-const TF_PING: u8 = 1;
-const TF_PONG: u8 = 2;
-const TF_UP: u8 = 3;
-const TF_UP_END: u8 = 4;
-const TF_UP_STAT: u8 = 5;
-const TF_DOWN_REQ: u8 = 6;
-const TF_DOWN: u8 = 7;
-const TF_DOWN_END: u8 = 8;
-
-fn write_frame(w: &mut dyn Write, ty: u8, payload: &[u8]) -> io::Result<()> {
-    let mut hdr = [0u8; 5];
-    hdr[0] = ty;
-    hdr[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    w.write_all(&hdr)?;
-    w.write_all(payload)?;
-    w.flush()
-}
-fn read_frame(r: &mut dyn Read) -> io::Result<(u8, Vec<u8>)> {
-    let mut hdr = [0u8; 5];
-    r.read_exact(&mut hdr)?;
-    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-    if len > 4 * 1024 * 1024 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "test frame too large"));
-    }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload)?;
-    Ok((hdr[0], payload))
-}
-
-struct TestEndpoint { stop: Arc<AtomicBool> }
-impl TestEndpoint {
-    fn stop(&self) { self.stop.store(true, Ordering::SeqCst); }
-}
-fn start_tcp_endpoint(port: u16) -> io::Result<TestEndpoint> {
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    listener.set_nonblocking(true)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop2 = stop.clone();
-    thread::spawn(move || {
-        while !stop2.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    thread::spawn(move || {
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-                        let mut up_bytes: u64 = 0;
-                        loop {
-                            let (ty, payload) = match read_frame(&mut stream) {
-                                Ok(v) => v,
-                                Err(_) => break,
-                            };
-                            match ty {
-                                TF_PING => { if write_frame(&mut stream, TF_PONG, &payload).is_err() { break; } }
-                                TF_UP => up_bytes += payload.len() as u64,
-                                TF_UP_END => {
-                                    if write_frame(&mut stream, TF_UP_STAT, &up_bytes.to_be_bytes()).is_err() { break; }
-                                    up_bytes = 0;
-                                }
-                                TF_DOWN_REQ => {
-                                    let ms = if payload.len() >= 8 {
-                                        u64::from_be_bytes(payload[..8].try_into().unwrap())
-                                    } else { 1000 };
-                                    let deadline = Instant::now() + Duration::from_millis(ms);
-                                    let chunk = vec![0xA5u8; 64 * 1024];
-                                    let mut sent: u64 = 0;
-                                    let mut failed = false;
-                                    while Instant::now() < deadline {
-                                        if write_frame(&mut stream, TF_DOWN, &chunk).is_err() { failed = true; break; }
-                                        sent += chunk.len() as u64;
-                                    }
-                                    if failed { break; }
-                                    if write_frame(&mut stream, TF_DOWN_END, &sent.to_be_bytes()).is_err() { break; }
-                                }
-                                _ => break,
-                            }
-                        }
-                    });
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => thread::sleep(Duration::from_millis(20)),
-            }
-        }
-    });
-    Ok(TestEndpoint { stop })
-}
-
-// UDP test datagram: "BHT1" | type | seq u32 | value u32 | payload...
-fn udp_test_packet(ty: u8, seq: u32, value: u32, total_len: usize) -> Vec<u8> {
-    let mut p = vec![0x5Au8; total_len.max(13)];
-    p[0..4].copy_from_slice(b"BHT1");
-    p[4] = ty;
-    p[5..9].copy_from_slice(&seq.to_be_bytes());
-    p[9..13].copy_from_slice(&value.to_be_bytes());
-    p
-}
-fn parse_udp_test_packet(p: &[u8]) -> Option<(u8, u32, u32)> {
-    if p.len() < 13 || &p[0..4] != b"BHT1" { return None; }
-    Some((p[4],
-          u32::from_be_bytes(p[5..9].try_into().unwrap()),
-          u32::from_be_bytes(p[9..13].try_into().unwrap())))
-}
-fn start_udp_endpoint(port: u16) -> io::Result<TestEndpoint> {
-    let socket = Arc::new(UdpSocket::bind(("127.0.0.1", port))?);
-    socket.set_read_timeout(Some(Duration::from_millis(200)))?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop2 = stop.clone();
-    thread::spawn(move || {
-        let mut buf = vec![0u8; 2048];
-        let mut up_seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        let mut up_bytes: u64 = 0;
-        let mut flooding_until: Option<Instant> = None;
-        while !stop2.load(Ordering::Relaxed) {
-            let (n, peer) = match socket.recv_from(&mut buf) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let Some((ty, seq, value)) = parse_udp_test_packet(&buf[..n]) else { continue };
-            match ty {
-                TF_PING => {
-                    let _ = udp_send_to(&socket, &udp_test_packet(TF_PONG, seq, 0, n), peer);
-                }
-                TF_UP => {
-                    if up_seen.insert(seq) { up_bytes += n as u64; }
-                }
-                TF_UP_END => {
-                    let stat = udp_test_packet(TF_UP_STAT, up_seen.len() as u32,
-                                               (up_bytes & 0xffff_ffff) as u32, 64);
-                    for _ in 0..3 { let _ = udp_send_to(&socket, &stat, peer); }
-                    up_seen.clear();
-                    up_bytes = 0;
-                }
-                TF_DOWN_REQ => {
-                    if flooding_until.map(|t| Instant::now() < t).unwrap_or(false) { continue; }
-                    let ms = value as u64;
-                    flooding_until = Some(Instant::now() + Duration::from_millis(ms));
-                    let sock = socket.clone();
-                    thread::spawn(move || {
-                        let deadline = Instant::now() + Duration::from_millis(ms);
-                        let mut seq: u32 = 0;
-                        while Instant::now() < deadline {
-                            for _ in 0..20 {
-                                let pkt = udp_test_packet(TF_DOWN, seq, 0, 1200);
-                                if udp_send_to(&sock, &pkt, peer).is_err() { break; }
-                                seq += 1;
-                            }
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        let end = udp_test_packet(TF_DOWN_END, seq, 0, 64);
-                        for _ in 0..5 {
-                            let _ = udp_send_to(&sock, &end, peer);
-                            thread::sleep(Duration::from_millis(50));
-                        }
-                    });
-                }
-                _ => {}
-            }
-        }
-    });
-    Ok(TestEndpoint { stop })
-}
-
-#[derive(Clone, Debug, Default)]
-struct TestResult {
-    transport: String,
-    ok: bool,
-    note: String,
-    ping_ms: f64,
-    up_mbps: f64,
-    down_mbps: f64,
-    loss_pct: Option<f64>,
-    score: f64,
-}
-
-fn tcp_test_measure(addr: &str, budget: Duration, with_udp_probe: Option<&str>)
-    -> Result<(f64, f64, f64, Option<f64>), String>
-{
-    let total_start = Instant::now();
-    // connect (retry while the client subprocess establishes the tunnel)
-    let mut stream: Option<TcpStream> = None;
-    let connect_deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < connect_deadline {
-        if let Ok(mut s) = dial_tcp(addr, Duration::from_secs(2)) {
-            let _ = s.set_nodelay(true);
-            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-            if write_frame(&mut s, TF_PING, &1u32.to_be_bytes()).is_ok() {
-                if let Ok((TF_PONG, _)) = read_frame(&mut s) {
-                    stream = Some(s);
-                    break;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(300));
-    }
-    let mut stream = stream.ok_or_else(|| "could not connect through the tunnel (is the test server running and are the ports open?)".to_string())?;
-    // ping
-    let mut rtts: Vec<f64> = Vec::new();
-    for seq in 0..10u32 {
-        let t0 = Instant::now();
-        write_frame(&mut stream, TF_PING, &seq.to_be_bytes()).map_err(|e| format!("ping write: {}", e))?;
-        let (ty, _) = read_frame(&mut stream).map_err(|e| format!("ping read: {}", e))?;
-        if ty != TF_PONG { return Err("unexpected ping reply".into()); }
-        rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
-    }
-    let ping_ms = rtts.iter().sum::<f64>() / rtts.len() as f64;
-    // split remaining budget: upload / download (+ optional UDP probe)
-    let remaining = budget.saturating_sub(total_start.elapsed())
-        .max(Duration::from_millis(400));
-    let (up_dur, down_dur, udp_dur) = if with_udp_probe.is_some() {
-        (remaining.mul_f64(0.40), remaining.mul_f64(0.40), remaining.mul_f64(0.20))
-    } else {
-        (remaining.mul_f64(0.50), remaining.mul_f64(0.50), Duration::ZERO)
-    };
-    // upload
-    let chunk = vec![0xC3u8; 64 * 1024];
-    let up_start = Instant::now();
-    let mut up_sent: u64 = 0;
-    while up_start.elapsed() < up_dur {
-        write_frame(&mut stream, TF_UP, &chunk).map_err(|e| format!("upload write: {}", e))?;
-        up_sent += chunk.len() as u64;
-    }
-    write_frame(&mut stream, TF_UP_END, &[]).map_err(|e| format!("upload end: {}", e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let (ty, payload) = read_frame(&mut stream).map_err(|e| format!("upload stat: {}", e))?;
-    if ty != TF_UP_STAT || payload.len() < 8 { return Err("bad upload stat reply".into()); }
-    let up_received = u64::from_be_bytes(payload[..8].try_into().unwrap());
-    let up_elapsed = up_start.elapsed().as_secs_f64().max(0.001);
-    let up_mbps = (up_received.min(up_sent) as f64 * 8.0) / up_elapsed / 1e6;
-    // download
-    let down_ms = (down_dur.as_millis() as u64).max(100);
-    write_frame(&mut stream, TF_DOWN_REQ, &down_ms.to_be_bytes())
-        .map_err(|e| format!("download request: {}", e))?;
-    let down_start = Instant::now();
-    let mut down_bytes: u64 = 0;
-    loop {
-        let (ty, payload) = read_frame(&mut stream).map_err(|e| format!("download read: {}", e))?;
-        match ty {
-            TF_DOWN => down_bytes += payload.len() as u64,
-            TF_DOWN_END => break,
-            _ => return Err("unexpected download frame".into()),
-        }
-        if down_start.elapsed() > down_dur + Duration::from_secs(15) {
-            return Err("download timed out".into());
-        }
-    }
-    let down_elapsed = down_start.elapsed().as_secs_f64().max(0.001);
-    let down_mbps = (down_bytes as f64 * 8.0) / down_elapsed / 1e6;
-    drop(stream);
-    // optional native-UDP probe (udpmux)
-    let loss = match with_udp_probe {
-        Some(udp_addr) => udp_probe_loss(udp_addr, udp_dur).ok(),
-        None => None,
-    };
-    Ok((ping_ms, up_mbps, down_mbps, loss))
-}
-
-fn udp_probe_loss(addr: &str, dur: Duration) -> Result<f64, String> {
-    let addrs = resolve_host_port(addr).map_err(|e| e.to_string())?;
-    let sock = UdpSocket::bind(if addrs[0].is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })
-        .map_err(|e| e.to_string())?;
-    sock.connect(addrs[0]).map_err(|e| e.to_string())?;
-    sock.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
-    let start = Instant::now();
-    let mut sent: u32 = 0;
-    while start.elapsed() < dur {
-        for _ in 0..20 {
-            if sock.send(&udp_test_packet(TF_UP, sent, 0, 1200)).is_ok() { sent += 1; }
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    for _ in 0..5 {
-        let _ = sock.send(&udp_test_packet(TF_UP_END, sent, 0, 64));
-        thread::sleep(Duration::from_millis(100));
-        let mut buf = [0u8; 2048];
-        if let Ok(n) = sock.recv(&mut buf) {
-            if let Some((TF_UP_STAT, received, _)) = parse_udp_test_packet(&buf[..n]) {
-                if sent == 0 { return Ok(0.0); }
-                return Ok((1.0 - (received.min(sent) as f64 / sent as f64)) * 100.0);
-            }
-        }
-    }
-    Err("no UDP stat reply".into())
-}
-
-fn udp_test_measure(addr: &str, budget: Duration) -> Result<(f64, f64, f64, Option<f64>), String> {
-    let total_start = Instant::now();
-    let addrs = resolve_host_port(addr).map_err(|e| e.to_string())?;
-    let sock = UdpSocket::bind(if addrs[0].is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })
-        .map_err(|e| e.to_string())?;
-    sock.connect(addrs[0]).map_err(|e| e.to_string())?;
-    sock.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| e.to_string())?;
-    // connect/ping with retries while tunnel establishes
-    let mut rtts: Vec<f64> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut seq = 0u32;
-    while rtts.len() < 10 && Instant::now() < deadline {
-        let t0 = Instant::now();
-        if sock.send(&udp_test_packet(TF_PING, seq, 0, 64)).is_err() {
-            thread::sleep(Duration::from_millis(200));
-            continue;
-        }
-        let mut buf = [0u8; 2048];
-        match sock.recv(&mut buf) {
-            Ok(n) => {
-                if let Some((TF_PONG, s, _)) = parse_udp_test_packet(&buf[..n]) {
-                    if s == seq {
-                        rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
-                        seq += 1;
-                    }
-                }
-            }
-            Err(_) => thread::sleep(Duration::from_millis(100)),
-        }
-    }
-    if rtts.is_empty() {
-        return Err("no UDP reply through the tunnel (is the test server running and are the UDP ports open?)".into());
-    }
-    let ping_ms = rtts.iter().sum::<f64>() / rtts.len() as f64;
-    let remaining = budget.saturating_sub(total_start.elapsed()).max(Duration::from_millis(400));
-    let up_dur = remaining.mul_f64(0.5);
-    let down_dur = remaining.mul_f64(0.5);
-    // upload + loss
-    let up_start = Instant::now();
-    let mut sent: u32 = 0;
-    while up_start.elapsed() < up_dur {
-        for _ in 0..20 {
-            if sock.send(&udp_test_packet(TF_UP, sent, 0, 1200)).is_ok() { sent += 1; }
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    let mut up_received: Option<u32> = None;
-    for _ in 0..10 {
-        let _ = sock.send(&udp_test_packet(TF_UP_END, sent, 0, 64));
-        thread::sleep(Duration::from_millis(150));
-        let mut buf = [0u8; 2048];
-        // drain until stat or timeout
-        loop {
-            match sock.recv(&mut buf) {
-                Ok(n) => {
-                    if let Some((TF_UP_STAT, received, _)) = parse_udp_test_packet(&buf[..n]) {
-                        up_received = Some(received);
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        if up_received.is_some() { break; }
-    }
-    let up_received = up_received.ok_or("no UDP upload stat reply")?;
-    let up_elapsed = up_start.elapsed().as_secs_f64().max(0.001);
-    let up_mbps = (up_received as f64 * 1200.0 * 8.0) / up_elapsed / 1e6;
-    let up_loss = if sent > 0 { (1.0 - up_received.min(sent) as f64 / sent as f64) * 100.0 } else { 0.0 };
-    // download + loss
-    let down_ms = (down_dur.as_millis() as u32).max(100);
-    for _ in 0..3 {
-        let _ = sock.send(&udp_test_packet(TF_DOWN_REQ, 0, down_ms, 64));
-        thread::sleep(Duration::from_millis(50));
-    }
-    sock.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| e.to_string())?;
-    let down_start = Instant::now();
-    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut down_bytes: u64 = 0;
-    let mut down_total: Option<u32> = None;
-    while down_start.elapsed() < down_dur + Duration::from_secs(3) {
-        let mut buf = [0u8; 2048];
-        match sock.recv(&mut buf) {
-            Ok(n) => match parse_udp_test_packet(&buf[..n]) {
-                Some((TF_DOWN, s, _)) => {
-                    if seen.insert(s) { down_bytes += n as u64; }
-                }
-                Some((TF_DOWN_END, total, _)) => { down_total = Some(total); break; }
-                _ => {}
-            },
-            Err(_) => {
-                if down_total.is_some() { break; }
-            }
-        }
-    }
-    let down_elapsed = down_start.elapsed().as_secs_f64().max(0.001);
-    let down_mbps = (down_bytes as f64 * 8.0) / down_elapsed / 1e6;
-    let down_loss = match down_total {
-        Some(total) if total > 0 => (1.0 - (seen.len() as f64).min(total as f64) / total as f64) * 100.0,
-        _ => 100.0,
-    };
-    Ok((ping_ms, up_mbps, down_mbps, Some((up_loss + down_loss) / 2.0)))
-}
-
-fn run_protocol_test(link: &LinkData, base: u16, test_seconds: f64,
-                     only: Option<Transport>, write_config: Option<&str>) -> i32 {
-    if let Err(e) = validate_test_base(base) { eprintln!("error: {}", e); return 2; }
-    let (host, _) = match split_host_port(&link.addr) {
-        Ok(v) => v,
-        Err(e) => { eprintln!("error: {}", e); return 2; }
-    };
-    let dir = match temp_dir_unique("test-client") { Ok(d) => d, Err(e) => { eprintln!("error: {}", e); return 1; } };
-    println!("Backhaul protocol TEST (client)");
-    println!("Server: {}   base port: {}   ~{:.0}s per protocol, tested one by one",
-             host, base, test_seconds);
-    println!("Make sure the test server is running there:");
-    println!("  ./backhaul -c config-server.toml -test-server");
-    println!();
-    let mut results: Vec<TestResult> = Vec::new();
-    for (i, t) in TEST_TRANSPORTS.iter().enumerate() {
-        if let Some(o) = only { if o != *t { continue; } }
-        let (tunnel, fwd, echo) = test_ports(base, i);
-        print!("Testing {:8} (tunnel {}, forwarded {}) ... ", t.name(), tunnel, fwd);
-        let _ = io::stdout().flush();
-        // local test endpoint(s)
-        let mut endpoints: Vec<TestEndpoint> = Vec::new();
-        let mut setup_err: Option<String> = None;
-        if *t != Transport::Udp {
-            match start_tcp_endpoint(echo) {
-                Ok(e) => endpoints.push(e),
-                Err(e) => setup_err = Some(format!("cannot start local test endpoint on {}: {}", echo, e)),
-            }
-        }
-        if matches!(t, Transport::Udp | Transport::UdpMux) && setup_err.is_none() {
-            match start_udp_endpoint(echo) {
-                Ok(e) => endpoints.push(e),
-                Err(e) => setup_err = Some(format!("cannot start local UDP test endpoint on {}: {}", echo, e)),
-            }
-        }
-        if let Some(e) = setup_err {
-            println!("FAILED ({})", e);
-            results.push(TestResult { transport: t.name().into(), ok: false, note: e, ..Default::default() });
-            continue;
-        }
-        // client subprocess for this transport
-        let client_text = format!(
-"[client]\nremote_addr = \"{}\"\ntransport = \"{}\"\ntoken = \"{}\"\nconnection_pool = 2\n\
-retry_interval = 1\ndial_timeout = 3\nkeepalive_period = 5\nnodelay = true\n\
-mux_version = {}\nmux_framesize = {}\nmux_recievebuffer = {}\nmux_streambuffer = {}\n\
-accept_udp = {}\nsniffer = false\nweb_port = 0\nlog_level = \"warn\"\nskip_optz = true\n",
-            toml_escape(&join_host_port(&host, tunnel)), t.name(), toml_escape(&link.token),
-            link.mux_version, link.mux_framesize, link.mux_recievebuffer.max(16 * 1024 * 1024),
-            link.mux_streambuffer.max(1024 * 1024), link.accept_udp);
-        let mut child = match spawn_self_config(&client_text, &dir, &format!("client-{}", t.name())) {
-            Ok(c) => c,
-            Err(e) => {
-                println!("FAILED ({})", e);
-                results.push(TestResult { transport: t.name().into(), ok: false, note: e, ..Default::default() });
-                for e in &endpoints { e.stop(); }
-                continue;
-            }
-        };
-        let budget = Duration::from_secs_f64(test_seconds);
-        let fwd_addr = join_host_port(&host, fwd);
-        let measured = if *t == Transport::Udp {
-            udp_test_measure(&fwd_addr, budget)
-        } else if *t == Transport::UdpMux {
-            tcp_test_measure(&fwd_addr, budget, Some(&fwd_addr))
-        } else {
-            tcp_test_measure(&fwd_addr, budget, None)
-        };
-        kill_child(&mut child);
-        for e in &endpoints { e.stop(); }
-        thread::sleep(Duration::from_millis(200));
-        match measured {
-            Ok((ping, up, down, loss)) => {
-                println!("OK  ping {:.1} ms  up {:.2} Mbps  down {:.2} Mbps{}",
-                         ping, up, down,
-                         loss.map(|l| format!("  loss {:.1}%", l)).unwrap_or_default());
-                results.push(TestResult { transport: t.name().into(), ok: true, note: String::new(),
-                    ping_ms: ping, up_mbps: up, down_mbps: down, loss_pct: loss, score: 0.0 });
-            }
-            Err(e) => {
-                println!("FAILED ({})", e);
-                results.push(TestResult { transport: t.name().into(), ok: false, note: e, ..Default::default() });
-            }
-        }
-    }
-    // scoring: 70% speed (relative), 20% ping (relative), 10% loss
-    let max_speed = results.iter().filter(|r| r.ok)
-        .map(|r| (r.up_mbps + r.down_mbps) / 2.0).fold(0.0f64, f64::max);
-    let min_ping = results.iter().filter(|r| r.ok && r.ping_ms > 0.0)
-        .map(|r| r.ping_ms).fold(f64::INFINITY, f64::min);
-    for r in results.iter_mut() {
-        if r.ok {
-            let speed_part = if max_speed > 0.0 { ((r.up_mbps + r.down_mbps) / 2.0) / max_speed } else { 0.0 };
-            let ping_part = if min_ping.is_finite() && r.ping_ms > 0.0 { (min_ping / r.ping_ms).min(1.0) } else { 0.0 };
-            let loss_part = 1.0 - (r.loss_pct.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
-            r.score = 100.0 * (0.70 * speed_part + 0.20 * ping_part + 0.10 * loss_part);
-        }
-    }
-    results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-    println!("\n{:<4} {:<9} {:<8} {:>10} {:>11} {:>11} {:>8} {:>7}",
-             "rank", "protocol", "status", "ping ms", "up Mbps", "down Mbps", "loss %", "score");
-    println!("{}", "-".repeat(78));
-    for (idx, r) in results.iter().enumerate() {
-        if r.ok {
-            println!("{:<4} {:<9} {:<8} {:>10.1} {:>11.2} {:>11.2} {:>8} {:>7.1}",
-                     idx + 1, r.transport, "OK", r.ping_ms, r.up_mbps, r.down_mbps,
-                     r.loss_pct.map(|l| format!("{:.1}", l)).unwrap_or_else(|| "-".into()), r.score);
-        } else {
-            println!("{:<4} {:<9} {:<8} {}", idx + 1, r.transport, "FAILED", r.note);
-        }
-    }
-    let best = results.iter().find(|r| r.ok);
-    let _ = fs::remove_dir_all(&dir);
-    match best {
-        Some(b) => {
-            println!("\nRecommended protocol: {} (score {:.1}, ping {:.1} ms, up {:.2} Mbps, down {:.2} Mbps)",
-                     b.transport, b.score, b.ping_ms, b.up_mbps, b.down_mbps);
-            println!("To use it: set transport = \"{}\" in BOTH the server config (bind port {}) and the client config.",
-                     b.transport, base);
-            if let Some(path) = write_config {
-                let addr = join_host_port(&host, base);
-                let text = client_config_toml(link, Some(&b.transport), Some(&addr));
-                match fs::write(path, text) {
-                    Ok(()) => println!("Wrote client config with the best protocol to {}", path),
-                    Err(e) => eprintln!("warning: could not write {}: {}", path, e),
-                }
-            }
-            0
-        }
-        None => {
-            eprintln!("\nNo protocol connected. Check: test server running? token matches the link? firewall ports open (test server opens them itself by default)?");
-            1
-        }
-    }
-}
-
 
 // ---------------------------------------------------------------- main
-const VERSION: &str = "v0.8.1";
+const VERSION: &str = "v0.9.0";
 
 fn print_help(prog: &str) {
     println!("Backhaul {} (Rust reimplementation of Musixal/Backhaul, plus udpmux)
 
 Usage:
-  {p}                                  open the interactive menu (Finglish TUI)
+  {p}                                  open the interactive menu (asks Iran or Kharej first)
   {p} -c /path/to/config.toml          run server or client from config
   {p} -gen-token [length]              print a random token (default 48 chars)
   {p} -c server.toml -export-link -public-addr <ip-or-domain:port>
@@ -4650,9 +3854,6 @@ Usage:
   {p} -link \"backhaul://...\"          run client directly from a link
   {p} -import-link \"backhaul://...\" -o config-client.toml
                                         write client config from a link
-  {p} -c server.toml -test-server      protocol test server (all 8 transports,
-                                        opens firewall ports itself, auto-closes)
-  {p} -test -link \"backhaul://...\"    test all protocols (~15s each), print table
 
 Options:
   -c <path>              config file (TOML)
@@ -4660,19 +3861,10 @@ Options:
   -export-link           with -c server config: print config link and exit
   -public-addr <a:p>     public IP/domain:port of the server (for -export-link;
                          you enter this yourself; prompted if omitted on a TTY)
-  -link <link>           run client from link (or, with -test, test from link)
+  -link <link>           run client from link
   -import-link <link>    write client config from link (needs -o, -force to overwrite)
   -o <path>              output config path for -import-link
   -force                 overwrite output file if it exists
-  -test-server           run protocol test server (needs -c server config)
-  -test                  run protocol test client (needs -link)
-  -test-seconds <n>      seconds per protocol in -test (default 15)
-  -test-server-seconds <n>  test server lifetime (default 300)
-  -test-base-port <n>    first test port (default: server bind / link port)
-  -test-protocol <name>  test only one protocol
-  -test-write-config <path>  after -test, write client config with best protocol
-  -no-open-firewall      test server: do NOT open firewall ports automatically
-  -open-firewall         test server: open firewall ports (this is the default)
   -v                     print version
   -h                     print this help
 
@@ -4688,7 +3880,7 @@ fn is_tty_stdin() -> bool {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let prog = args.first().cloned().unwrap_or_else(|| "backhaul".into());
-    // No arguments: interactive Finglish menu on a TTY (or when
+    // No arguments: interactive English menu on a TTY (or when
     // forced for tests); otherwise print help so scripts don't hang.
     if args.len() == 1 {
         let forced = std::env::var("BACKHAUL_MENU_FORCE").map(|v| v == "1").unwrap_or(false);
@@ -4707,14 +3899,6 @@ fn main() {
     let mut import_link = String::new();
     let mut output_path = String::new();
     let mut force = false;
-    let mut test_flag = false;
-    let mut test_server_flag = false;
-    let mut test_seconds: f64 = 15.0;
-    let mut test_server_seconds: u64 = 300;
-    let mut test_base_port: Option<u16> = None;
-    let mut test_protocol: Option<Transport> = None;
-    let mut test_write_config: Option<String> = None;
-    let mut open_firewall = true;
 
     // normalize -flag=value / --flag value forms
     let mut flat: Vec<String> = Vec::new();
@@ -4771,46 +3955,6 @@ fn main() {
             "-import-link" | "--import-link" => import_link = next_val(&flat, &mut i, "-import-link"),
             "-o" | "--output" => output_path = next_val(&flat, &mut i, "-o"),
             "-force" | "--force" => force = true,
-            "-test" | "--test" => test_flag = true,
-            "-test-server" | "--test-server" => test_server_flag = true,
-            "-test-seconds" | "--test-seconds" => {
-                let v = next_val(&flat, &mut i, "-test-seconds");
-                test_seconds = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid -test-seconds {:?}", v);
-                    std::process::exit(2);
-                });
-            }
-            "-test-server-seconds" | "--test-server-seconds" => {
-                let v = next_val(&flat, &mut i, "-test-server-seconds");
-                test_server_seconds = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid -test-server-seconds {:?}", v);
-                    std::process::exit(2);
-                });
-            }
-            "-test-base-port" | "--test-base-port" => {
-                let v = next_val(&flat, &mut i, "-test-base-port");
-                let p: i64 = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid -test-base-port {:?}", v);
-                    std::process::exit(2);
-                });
-                if !valid_port(p) {
-                    eprintln!("error: -test-base-port out of range");
-                    std::process::exit(2);
-                }
-                test_base_port = Some(p as u16);
-            }
-            "-test-protocol" | "--test-protocol" => {
-                let v = next_val(&flat, &mut i, "-test-protocol").to_ascii_lowercase();
-                test_protocol = Some(Transport::parse(&v).unwrap_or_else(|| {
-                    eprintln!("error: unknown protocol {:?} (tcp, tcpmux, ws, wss, wsmux, wssmux, udp, udpmux)", v);
-                    std::process::exit(2);
-                }));
-            }
-            "-test-write-config" | "--test-write-config" => {
-                test_write_config = Some(next_val(&flat, &mut i, "-test-write-config"));
-            }
-            "-no-open-firewall" | "--no-open-firewall" => open_firewall = false,
-            "-open-firewall" | "--open-firewall" => open_firewall = true,
             other => {
                 eprintln!("unknown argument: {}", other);
                 eprintln!("Run {} -h for usage", prog);
@@ -4858,28 +4002,6 @@ fn main() {
             }
             Err(e) => { eprintln!("error: write {}: {}", output_path, e); std::process::exit(1); }
         }
-    }
-
-    // ---- protocol test client
-    if test_flag {
-        if link.is_empty() {
-            eprintln!("error: -test needs -link \"backhaul://...\"");
-            std::process::exit(2);
-        }
-        if !(0.5..=600.0).contains(&test_seconds) {
-            eprintln!("error: -test-seconds must be between 0.5 and 600");
-            std::process::exit(2);
-        }
-        let data = match parse_link(&link) {
-            Ok(d) => d,
-            Err(e) => { eprintln!("error: {}", e); std::process::exit(1); }
-        };
-        let base = match test_base_port {
-            Some(p) => p,
-            None => split_host_port(&data.addr).map(|(_, p)| p).unwrap_or(3080),
-        };
-        std::process::exit(run_protocol_test(&data, base, test_seconds,
-                                             test_protocol, test_write_config.as_deref()));
     }
 
     // ---- run client directly from link
@@ -4945,19 +4067,6 @@ fn main() {
             }
             Err(e) => { eprintln!("error: {}", e); std::process::exit(1); }
         }
-    }
-
-    // ---- protocol test server
-    if test_server_flag {
-        if cfg.server.bind_addr.is_empty() {
-            eprintln!("error: -test-server needs a server config with bind_addr");
-            std::process::exit(1);
-        }
-        let base = match test_base_port {
-            Some(p) => p,
-            None => split_host_port(&cfg.server.bind_addr).map(|(_, p)| p).unwrap_or(3080),
-        };
-        std::process::exit(run_test_server(cfg.server, base, test_server_seconds, open_firewall));
     }
 
     // ---- normal run with hot reload
