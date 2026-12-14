@@ -1,0 +1,13 @@
+Backhaul (Rust reimplementation)
+
+This project is a Rust reimplementation of Musixal/Backhaul
+(https://github.com/Musixal/Backhaul), a reverse tunneling solution
+originally written in Go by Musixal and contributors.
+
+The original project is licensed under the GNU Affero General Public
+License v3.0 (AGPL-3.0). This reimplementation is likewise licensed
+under AGPL-3.0-only; see the LICENSE file (copied from the original
+repository) for the full text.
+
+The "udpmux" transport is an addition of this Rust version and does
+not exist in the original project.
