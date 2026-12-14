@@ -12,6 +12,8 @@ set -euo pipefail
 REPO="mhrdd47/backhaul-rust"
 RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
 SOURCE_TARBALL="https://github.com/${REPO}/archive/refs/heads/main.tar.gz"
+RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
+CONFIG_FILES="config-server.toml config-client.toml config-server-udpmux.toml config-client-udpmux.toml"
 
 say() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -54,14 +56,55 @@ install_binary() { # install_binary SRC
   }
 }
 
+# Download example configs into the current directory (never overwrite).
+fetch_configs() {
+  for f in $CONFIG_FILES; do
+    if [ -f "./${f}" ]; then
+      say "Keeping existing ./${f}"
+    elif download "${RAW_BASE}/${f}" "./${f}" 2>/dev/null; then
+      say "Downloaded example config ./${f}"
+    else
+      warn "could not download ${f}; get it from https://github.com/${REPO}"
+    fi
+  done
+}
+
+# Verify SHA-256 against the release checksums.txt when present.
+verify_checksum() { # verify_checksum FILE ASSET_NAME
+  if download "${RELEASE_BASE}/checksums.txt" "${TMP}/checksums.txt" 2>/dev/null \
+     && [ -s "${TMP}/checksums.txt" ]; then
+    expected="$(awk -v a="$2" '$2 == a || $2 == "*" a {print $1}' "${TMP}/checksums.txt" | head -n 1)"
+    if [ -z "$expected" ]; then
+      warn "checksums.txt has no entry for $2; skipping checksum verification"
+      return 0
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+      actual="$(sha256sum "$1" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      actual="$(shasum -a 256 "$1" | awk '{print $1}')"
+    else
+      warn "no sha256sum/shasum available; skipping checksum verification"
+      return 0
+    fi
+    if [ "$actual" != "$expected" ]; then
+      die "checksum mismatch for $2 (expected ${expected}, got ${actual}); aborting"
+    fi
+    say "Checksum verified (sha256) for $2"
+  else
+    warn "no checksums.txt in the latest release; skipping checksum verification"
+  fi
+}
+
 # 1) Try the prebuilt release binary.
 say "Trying prebuilt binary: ${RELEASE_BASE}/${ASSET}"
 if download "${RELEASE_BASE}/${ASSET}" "${TMP}/backhaul" 2>/dev/null \
    && [ -s "${TMP}/backhaul" ]; then
+  verify_checksum "${TMP}/backhaul" "${ASSET}"
   install_binary "${TMP}/backhaul"
   say "Installed prebuilt binary to ${DEST}"
+  fetch_configs
 else
-  warn "no prebuilt release binary available yet; building from source"
+  warn "no prebuilt release binary for ${ASSET}; building from source"
 
   # 2) Fall back to building from source.
   say "Downloading source: ${SOURCE_TARBALL}"
@@ -90,12 +133,12 @@ else
   say "Installed built binary to ${DEST}"
 
   # Keep example configs next to the user for reference.
-  for f in config-server.toml config-client.toml \
-           config-server-udpmux.toml config-client-udpmux.toml; do
+  for f in $CONFIG_FILES; do
     if [ -f "${SRC_DIR}/${f}" ] && [ ! -f "./${f}" ]; then
       cp "${SRC_DIR}/${f}" "./${f}" || true
     fi
   done
+  fetch_configs
 fi
 
 # 3) Verify and print next steps.

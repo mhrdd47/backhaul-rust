@@ -16,20 +16,23 @@ Licensed under **AGPL-3.0**, same as the original (see `LICENSE`/`NOTICE`).
 curl -fsSL https://raw.githubusercontent.com/mhrdd47/backhaul-rust/main/install.sh | bash
 ```
 
-The installer downloads a prebuilt binary from
+The installer downloads the prebuilt binary from
 [GitHub Releases](https://github.com/mhrdd47/backhaul-rust/releases)
-when one is published; otherwise it downloads the
+— release **v0.7.2** provides a ready-to-run **linux-amd64** binary
+(`backhaul-linux-amd64`), so installation on x86_64 takes seconds
+with no build. There is no arm64 release asset yet: on arm64 (and
+whenever no matching release binary is available) the installer
+automatically falls back to downloading the
 [source tarball](https://github.com/mhrdd47/backhaul-rust/archive/refs/heads/main.tar.gz),
-installs Rust via rustup if needed, builds from source, and installs
-the binary to `/usr/local/bin/backhaul` (or `~/.local/bin` without
-root). It then prints the next steps.
+installing Rust via rustup if needed, and building from source.
+Either way it installs the binary to `/usr/local/bin/backhaul`
+(or `~/.local/bin` without root), downloads the example config
+files into the current directory (without overwriting existing
+ones), and prints the next steps.
 
-> Maintainer note: prebuilt release binaries are published by the
-> `Release binaries` GitHub Actions workflow
-> (`.github/workflows/release.yml`) — run it manually from the
-> Actions tab or push a `v*` tag. Until the first release is
-> published, the installer automatically falls back to building from
-> source, so the one-liner works either way.
+If the release provides a `checksums.txt` asset, the installer
+verifies the downloaded binary's SHA-256 against it and aborts on
+mismatch; if no checksums file is present it warns and continues.
 
 ## Quick start
 
@@ -225,7 +228,7 @@ ports = ["443", "8080=80"]     # forwarded ports
 heartbeat = 40
 keepalive_period = 75
 nodelay = true
-web_port = 2060
+web_port = 0                  # web UI off (safer default; see Security)
 log_level = "info"
 ```
 
@@ -282,6 +285,17 @@ Monitoring: with `web_port > 0`, `GET /` shows status + per-port usage,
 `sniffer = true`, `GET /data` returns per-port usage JSON; usage is
 merged into `sniffer_log` every 15 s in the original
 `[{"Port":…,"Usage":…}]` format.
+
+> **Security — web UI:** the monitoring web UI binds `0.0.0.0` and has
+> **no authentication** (inherited from the original). Anyone who can
+> reach `web_port` can see tunnel status and usage. The example
+> configs therefore ship with `web_port = 0` (disabled). Only enable
+> it (e.g. `web_port = 2060`) if you firewall that port so only you
+> can reach it. Likewise, always replace the placeholder
+> `token = "your_token"` / `paste-generated-token-here` in the
+> examples with your own strong token (`backhaul -gen-token`): the
+> placeholder and the inherited empty-token default (`musix`) are
+> publicly known.
 
 ## Running as a service
 

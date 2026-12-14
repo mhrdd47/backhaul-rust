@@ -6,6 +6,6 @@ token = "your_token"
 connection_pool = 2
 retry_interval = 3
 keepalive_period = 10
-web_port = 2060
+web_port = 0               # Monitoring web UI port (0 = disabled, safer; UI binds 0.0.0.0 with NO auth — only enable behind a firewall)
 log_level = "info"
 skip_optz = true

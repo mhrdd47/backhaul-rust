@@ -13,7 +13,7 @@ mux_framesize = 32768         # SMUX max frame size
 mux_recievebuffer = 4194304   # SMUX receive buffer (note original spelling)
 mux_streambuffer = 65536      # SMUX per-stream buffer
 sniffer = false               # Traffic monitoring
-web_port = 2060               # Monitoring web UI port (0 disables)
+web_port = 0               # Monitoring web UI port (0 = disabled, safer; UI binds 0.0.0.0 with NO auth — only enable behind a firewall)
 sniffer_log = "backhaul.json" # Usage log file
 # tls_cert = "/root/server.crt" # required for wss/wssmux
 # tls_key = "/root/server.key"  # required for wss/wssmux

@@ -14,7 +14,7 @@ mux_framesize = 32768
 mux_recievebuffer = 4194304
 mux_streambuffer = 65536
 sniffer = false
-web_port = 2060
+web_port = 0               # Monitoring web UI port (0 = disabled, safer; UI binds 0.0.0.0 with NO auth — only enable behind a firewall)
 sniffer_log = "backhaul.json"
 log_level = "info"
 skip_optz = false
