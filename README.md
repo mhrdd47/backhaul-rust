@@ -249,6 +249,217 @@ so_sndbuf = 4194304
 Run each side with `backhaul -c <config>.toml`, or create the same
 tunnels from the interactive menu (`backhaul` with no arguments).
 
+## Parameter examples by protocol
+
+Complete Iran (server) and Kharej (client) example configs for each of
+the `tcp`, `tcpmux`, `wsmux`, and `wssmux` transports, using the
+default parameter values from
+[B3hnamR/BackhaulManager](https://github.com/B3hnamR/BackhaulManager).
+Replace `1.2.3.4` with your Iran server's public IP and
+`your-token-here` with a strong token from `backhaul -gen-token` — the
+token and transport must be identical on both sides. Each example
+forwards port 443 on the Iran side to port 443 on the Kharej side.
+
+### tcp (tunnel port 8443)
+
+Iran (server):
+
+```toml
+[server]
+bind_addr = "0.0.0.0:8443"
+transport = "tcp"
+token = "your-token-here"
+keepalive_period = 75
+nodelay = true
+heartbeat = 40
+channel_size = 4096
+accept_udp = false
+sniffer = false
+web_port = 0
+log_level = "info"
+mss = 1360
+so_rcvbuf = 4194304
+so_sndbuf = 4194304
+ports = [
+  "443=127.0.0.1:443"
+]
+```
+
+Kharej (client):
+
+```toml
+[client]
+remote_addr = "1.2.3.4:8443"
+transport = "tcp"
+token = "your-token-here"
+connection_pool = 8
+aggressive_pool = false
+keepalive_period = 75
+dial_timeout = 10
+retry_interval = 3
+nodelay = true
+sniffer = false
+web_port = 0
+log_level = "info"
+mss = 1360
+so_rcvbuf = 4194304
+so_sndbuf = 4194304
+```
+
+### tcpmux (tunnel port 9443)
+
+Iran (server):
+
+```toml
+[server]
+bind_addr = "0.0.0.0:9443"
+transport = "tcpmux"
+token = "your-token-here"
+keepalive_period = 75
+nodelay = true
+heartbeat = 40
+channel_size = 4096
+mux_con = 8
+mux_version = 1
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 65536
+sniffer = false
+web_port = 0
+log_level = "info"
+mss = 1360
+so_rcvbuf = 4194304
+so_sndbuf = 4194304
+ports = [
+  "443=127.0.0.1:443"
+]
+```
+
+Kharej (client):
+
+```toml
+[client]
+remote_addr = "1.2.3.4:9443"
+transport = "tcpmux"
+token = "your-token-here"
+connection_pool = 8
+aggressive_pool = false
+keepalive_period = 75
+dial_timeout = 10
+retry_interval = 3
+nodelay = true
+mux_version = 1
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 65536
+sniffer = false
+web_port = 0
+log_level = "info"
+mss = 1360
+so_rcvbuf = 4194304
+so_sndbuf = 4194304
+```
+
+### wsmux (tunnel port 9643)
+
+Iran (server):
+
+```toml
+[server]
+bind_addr = "0.0.0.0:9643"
+transport = "wsmux"
+token = "your-token-here"
+keepalive_period = 75
+nodelay = true
+heartbeat = 40
+channel_size = 4096
+mux_con = 8
+mux_version = 1
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 65536
+sniffer = false
+web_port = 0
+log_level = "info"
+ports = [
+  "443=127.0.0.1:443"
+]
+```
+
+Kharej (client):
+
+```toml
+[client]
+remote_addr = "1.2.3.4:9643"
+transport = "wsmux"
+token = "your-token-here"
+connection_pool = 8
+aggressive_pool = false
+keepalive_period = 75
+dial_timeout = 10
+retry_interval = 3
+nodelay = true
+mux_version = 1
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 65536
+edge_ip = ""
+sniffer = false
+web_port = 0
+log_level = "info"
+```
+
+### wssmux (tunnel port 9743)
+
+Iran (server):
+
+```toml
+[server]
+bind_addr = "0.0.0.0:9743"
+transport = "wssmux"
+token = "your-token-here"
+keepalive_period = 75
+nodelay = true
+heartbeat = 40
+channel_size = 4096
+mux_con = 8
+mux_version = 1
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 65536
+tls_cert = "/path/to/cert.crt"
+tls_key = "/path/to/cert.key"
+sniffer = false
+web_port = 0
+log_level = "info"
+ports = [
+  "443=127.0.0.1:443"
+]
+```
+
+Kharej (client):
+
+```toml
+[client]
+remote_addr = "1.2.3.4:9743"
+transport = "wssmux"
+token = "your-token-here"
+connection_pool = 8
+aggressive_pool = false
+keepalive_period = 75
+dial_timeout = 10
+retry_interval = 3
+nodelay = true
+mux_version = 1
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 65536
+edge_ip = ""
+sniffer = false
+web_port = 0
+log_level = "info"
+```
+
 ## Build from source
 
 ```bash
