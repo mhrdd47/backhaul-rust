@@ -1,0 +1,36 @@
+[server] # Local, IRAN
+bind_addr = "0.0.0.0:3080"    # Address and port for the server to listen on (mandatory)
+transport = "tcp"             # "tcp", "tcpmux", "ws", "wss", "wsmux", "wssmux", "udp", "udpmux" (mandatory)
+accept_udp = false            # tcp only: transfer UDP over the TCP transport
+token = "your_token"          # Authentication token (optional, default "musix")
+keepalive_period = 75         # TCP keepalive interval, seconds
+nodelay = true                # TCP_NODELAY
+channel_size = 2048           # Tunnel/local queue size; excess connections are discarded
+heartbeat = 40                # Control-channel ping interval, seconds (min 1)
+mux_con = 8                   # tcpmux/wsmux/wssmux/udpmux: max concurrent streams per session
+mux_version = 1               # SMUX protocol version (1 or 2)
+mux_framesize = 32768         # SMUX max frame size
+mux_recievebuffer = 4194304   # SMUX receive buffer (note original spelling)
+mux_streambuffer = 65536      # SMUX per-stream buffer
+sniffer = false               # Traffic monitoring
+web_port = 2060               # Monitoring web UI port (0 disables)
+sniffer_log = "backhaul.json" # Usage log file
+# tls_cert = "/root/server.crt" # required for wss/wssmux
+# tls_key = "/root/server.key"  # required for wss/wssmux
+log_level = "info"            # panic, fatal, error, warn, info, debug, trace
+skip_optz = false             # Skip sysctl TCP tuning at startup
+# mss = 1360                  # TCP_MAXSEG
+# so_rcvbuf = 4194304
+# so_sndbuf = 1048576
+proxy_protocol = false        # Send PROXY protocol v2 header (tcp/tcpmux/wsmux/wssmux)
+
+ports = [
+    "443",
+    # "443-600",                # range, same port on client side
+    # "443-600:5201",           # range -> single target port
+    # "443-600=1.1.1.1:5201",   # range -> specific host:port
+    # "4000=5000",
+    # "127.0.0.2:443=5201",
+    # "443=1.1.1.1:5201",
+    # "127.0.0.2:443=1.1.1.1:5201",
+]
