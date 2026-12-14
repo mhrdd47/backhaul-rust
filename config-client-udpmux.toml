@@ -1,0 +1,11 @@
+# udpmux client example; transport must match the server.
+[client]
+remote_addr = "1.2.3.4:3080"
+transport = "udpmux"
+token = "your_token"
+connection_pool = 2
+retry_interval = 3
+keepalive_period = 10
+web_port = 2060
+log_level = "info"
+skip_optz = true
