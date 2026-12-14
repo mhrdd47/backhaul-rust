@@ -4636,7 +4636,7 @@ accept_udp = {}\nsniffer = false\nweb_port = 0\nlog_level = \"warn\"\nskip_optz 
 
 
 // ---------------------------------------------------------------- main
-const VERSION: &str = "v0.8.0";
+const VERSION: &str = "v0.8.1";
 
 fn print_help(prog: &str) {
     println!("Backhaul {} (Rust reimplementation of Musixal/Backhaul, plus udpmux)

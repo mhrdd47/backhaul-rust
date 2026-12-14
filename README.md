@@ -1,7 +1,7 @@
 # Backhaul — Rust reimplementation
 
 A Rust reimplementation of [Musixal/Backhaul](https://github.com/Musixal/Backhaul)
-(v0.8.0), the reverse-tunneling tool for NAT/firewall traversal. It is a
+(v0.8.1), the reverse-tunneling tool for NAT/firewall traversal. It is a
 **single Rust binary** (`src/main.rs` core, `src/menu.rs` interactive
 menu, `src/qr.rs` QR encoder) with **zero external crates** — it builds offline with a stock Rust toolchain. TLS
 for `wss`/`wssmux` is provided by `dlopen`-ing the system OpenSSL

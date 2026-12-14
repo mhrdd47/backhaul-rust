@@ -156,6 +156,16 @@ esac
 cat <<EOF
 
 Next steps:
+  Just run:
+       backhaul
+  That opens the interactive Finglish menu - create and manage
+  tunnels with Q&A prompts (systemd service and firewall are set
+  up automatically). Run it on both servers: create the server
+  tunnel on the Iran/entry side, copy its backhaul:// link, then
+  create the client tunnel on the Kharej/service side and paste
+  the link.
+
+  Manual config (optional, example configs were downloaded):
   1. Generate a strong token and paste it into both configs:
        backhaul -gen-token
   2. Server: edit config-server.toml (bind_addr, transport, token, ports), then:

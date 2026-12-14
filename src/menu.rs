@@ -1257,11 +1257,57 @@ fn tunnel_traffic(t: &Tunnel) -> Option<(u64, u64)> {
         _ => None,
     }
 }
-fn established_connections(port: u16) -> Option<usize> {
+/// Port part of an `ss` address field ("1.2.3.4:3080", "[::1]:3080",
+/// "*:3080"). Exact match only: ":3080" must not match ":30801".
+fn ss_addr_port(addr: &str) -> Option<u16> {
+    addr.rsplit(':').next()?.trim().parse().ok()
+}
+/// Count established sockets that belong to this tunnel only, by
+/// parsing the Local/Peer address fields of `ss` output:
+/// - server: local port is the tunnel port or a forwarded port
+/// - client: peer port is the remote tunnel port
+/// (Previously a substring search for ":<port>" matched unrelated
+/// sockets - e.g. ephemeral ports containing the digits - so every
+/// tunnel showed the same inflated number.)
+fn established_connections(t: &Tunnel) -> Option<usize> {
     let ss = which_tool("ss")?;
-    let (_, out) = run_quiet(&[ss, "-tn".into(), "state".into(), "established".into()]);
-    let needle = format!(":{}", port);
-    Some(out.lines().filter(|l| l.contains(&needle)).count())
+    let (ok, out) = run_quiet(&[ss, "-tn".into(), "state".into(), "established".into()]);
+    if !ok { return None; }
+    let mut local_ports: Vec<u16> = Vec::new();
+    if t.role == "server" {
+        local_ports.push(t.port);
+        if let Ok(cfg) = load_config(&t.config_path().display().to_string()) {
+            if let Ok(mappings) = parse_port_mappings(&cfg.server.ports) {
+                for m in mappings {
+                    if !local_ports.contains(&m.local_port) {
+                        local_ports.push(m.local_port);
+                    }
+                }
+            }
+        }
+    }
+    let mut count = 0usize;
+    for line in out.lines() {
+        // With `state established` ss drops the State column:
+        //   Recv-Q Send-Q Local Peer [Process]
+        // Without it: State Recv-Q Send-Q Local Peer [Process]
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 || fields[0] == "State" || fields[0] == "Recv-Q" { continue; }
+        let (local, peer) = if fields[0].chars().all(|c| c.is_ascii_digit()) {
+            (fields[2], fields[3])
+        } else if fields.len() >= 5 {
+            (fields[3], fields[4])
+        } else { continue; };
+        let local_port = ss_addr_port(local);
+        let peer_port = ss_addr_port(peer);
+        let mine = if t.role == "server" {
+            local_port.map(|p| local_ports.contains(&p)).unwrap_or(false)
+        } else {
+            peer_port == Some(t.port)
+        };
+        if mine { count += 1; }
+    }
+    Some(count)
 }
 fn show_status(ui: &Ui) {
     ui.title("vaziyat-e tunnel-ha");
@@ -1282,7 +1328,7 @@ fn show_status(ui: &Ui) {
             let listening = !tunnel_port_free(&t.transport, t.port);
             println!("    port-e tunnel gush mide: {}", if listening { "are" } else { "kheyr" });
         }
-        match established_connections(t.port) {
+        match established_connections(t) {
             Some(n) => println!("    connection-haye faal (ss): {}", n),
             None => println!("    connection-ha: na-moshakhas (ss peyda nashod)"),
         }
