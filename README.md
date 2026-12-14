@@ -121,6 +121,134 @@ backhaul -c config-server.toml -export-link -public-addr example.com:3080
 backhaul -link "backhaul://..."
 ```
 
+## Example configs
+
+Two complete tcpmux tunnels, each with its Iran (server) and Kharej
+(client) side. Replace `1.2.3.4` with your Iran server's public IP and
+`your-token-here` with a strong token from `backhaul -gen-token` — the
+token must be identical on both sides.
+
+### Example 1: tcpmux on port 9000, forwarding 447
+
+Higher concurrency (`mux_con = 16`, `connection_pool = 16` with
+`aggressive_pool = true`) for busier tunnels. Traffic arriving on the
+Iran server at port 447 is forwarded through the tunnel to port 447 on
+the Kharej side.
+
+Iran (server):
+
+```toml
+[server]
+bind_addr = "0.0.0.0:9000"
+transport = "tcpmux"
+token = "your-token-here"
+keepalive_period = 75
+nodelay = true
+heartbeat = 40
+channel_size = 2048
+mux_con = 16
+mux_version = 1
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 65536
+sniffer = false
+web_port = 0
+log_level = "info"
+mss = 1360
+so_rcvbuf = 4194304
+so_sndbuf = 4194304
+ports = [
+  "447=127.0.0.1:447"
+]
+```
+
+Kharej (client):
+
+```toml
+[client]
+remote_addr = "1.2.3.4:9000"
+transport = "tcpmux"
+token = "your-token-here"
+connection_pool = 16
+aggressive_pool = true
+keepalive_period = 75
+nodelay = true
+retry_interval = 3
+dial_timeout = 10
+mux_version = 1
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 65536
+sniffer = false
+web_port = 0
+log_level = "info"
+mss = 1360
+so_rcvbuf = 4194304
+so_sndbuf = 4194304
+```
+
+### Example 2: tcpmux on port 9333, forwarding 444
+
+Lighter settings (`mux_con = 8`, `connection_pool = 8`,
+`aggressive_pool = false`, larger `channel_size = 4096`) for a calmer
+tunnel. Traffic arriving on the Iran server at port 444 is forwarded
+through the tunnel to port 444 on the Kharej side.
+
+Iran (server):
+
+```toml
+[server]
+bind_addr = "0.0.0.0:9333"
+transport = "tcpmux"
+token = "your-token-here"
+keepalive_period = 75
+nodelay = true
+heartbeat = 40
+channel_size = 4096
+mux_con = 8
+mux_version = 1
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 65536
+sniffer = false
+web_port = 0
+log_level = "info"
+mss = 1360
+so_rcvbuf = 4194304
+so_sndbuf = 4194304
+ports = [
+  "444=127.0.0.1:444"
+]
+```
+
+Kharej (client):
+
+```toml
+[client]
+remote_addr = "1.2.3.4:9333"
+transport = "tcpmux"
+token = "your-token-here"
+connection_pool = 8
+aggressive_pool = false
+keepalive_period = 75
+nodelay = true
+retry_interval = 3
+dial_timeout = 10
+mux_version = 1
+mux_framesize = 32768
+mux_recievebuffer = 4194304
+mux_streambuffer = 65536
+sniffer = false
+web_port = 0
+log_level = "info"
+mss = 1360
+so_rcvbuf = 4194304
+so_sndbuf = 4194304
+```
+
+Run each side with `backhaul -c <config>.toml`, or create the same
+tunnels from the interactive menu (`backhaul` with no arguments).
+
 ## Build from source
 
 ```bash
