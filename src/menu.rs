@@ -1,4 +1,4 @@
-// Interactive English TUI menu (v0.9.0: role-first Iran/Kharej).
+// Interactive English TUI menu (v0.10.0: role-first Iran/Kharej, all parameters).
 // Zero external crates. Opened by running `backhaul` with no
 // arguments on a TTY (or BACKHAUL_MENU_FORCE=1, used by tests).
 // All existing CLI flags keep working unchanged.
@@ -689,6 +689,26 @@ struct Draft {
     log_level: String,
     tls_cert: String,
     tls_key: String,
+    // v0.10.0: every remaining config parameter
+    bind_addr: String,
+    channel_size: i64,
+    mux_session: i64,
+    mux_version: i64,
+    mux_framesize: i64,
+    mux_recievebuffer: i64,
+    mux_streambuffer: i64,
+    proxy_protocol: bool,
+    sniffer: bool,
+    sniffer_log: String,
+    skip_optz: bool,
+    mss: i64,
+    so_rcvbuf: i64,
+    so_sndbuf: i64,
+    pprof: bool,
+    aggressive_pool: bool,
+    retry_interval: i64,
+    dial_timeout: i64,
+    edge_ip: String,
 }
 impl Default for Draft {
     fn default() -> Draft {
@@ -698,6 +718,14 @@ impl Default for Draft {
             heartbeat: 40, keepalive: 75, mux_con: 8, connection_pool: 8,
             nodelay: true, accept_udp: false, web_port: 0,
             log_level: "info".into(), tls_cert: String::new(), tls_key: String::new(),
+            bind_addr: "0.0.0.0:3080".into(), channel_size: 2048,
+            mux_session: 1, mux_version: 1, mux_framesize: 32768,
+            mux_recievebuffer: 4194304, mux_streambuffer: 65536,
+            proxy_protocol: false, sniffer: false,
+            sniffer_log: "backhaul.json".into(), skip_optz: false,
+            mss: 0, so_rcvbuf: 0, so_sndbuf: 0, pprof: false,
+            aggressive_pool: false, retry_interval: 3, dial_timeout: 10,
+            edge_ip: String::new(),
         }
     }
 }
@@ -707,46 +735,72 @@ fn draft_config_toml(d: &Draft) -> String {
             .collect::<Vec<_>>().join(", ");
         format!(
 "# Backhaul server config - tunnel '{}' (created with the menu)\n# NOTE: this file contains a token; keep it private.\n[server]\n\
-bind_addr = \"0.0.0.0:{}\"\ntransport = \"{}\"\ntoken = \"{}\"\nports = [{}]\n\
-heartbeat = {}\nkeepalive_period = {}\nnodelay = {}\naccept_udp = {}\n\
-channel_size = 2048\nmux_con = {}\nmux_version = 1\nmux_framesize = 32768\n\
-mux_recievebuffer = 4194304\nmux_streambuffer = 65536\n\
-tls_cert = \"{}\"\ntls_key = \"{}\"\nsniffer = false\nweb_port = {}\n\
-log_level = \"{}\"\nskip_optz = true\n",
-            d.name, d.port, d.transport, toml_escape(&d.token), ports,
-            d.heartbeat, d.keepalive, d.nodelay, d.accept_udp, d.mux_con,
-            toml_escape(&d.tls_cert), toml_escape(&d.tls_key), d.web_port, d.log_level)
+bind_addr = \"{}\"\ntransport = \"{}\"\ntoken = \"{}\"\nports = [{}]\n\
+channel_size = {}\nheartbeat = {}\nmux_con = {}\nmux_session = {}\n\
+mux_version = {}\nmux_framesize = {}\nmux_recievebuffer = {}\n\
+mux_streambuffer = {}\naccept_udp = {}\nproxy_protocol = {}\n\
+keepalive_period = {}\nnodelay = {}\nsniffer = {}\nsniffer_log = \"{}\"\n\
+web_port = {}\nlog_level = \"{}\"\nskip_optz = {}\nmss = {}\n\
+so_rcvbuf = {}\nso_sndbuf = {}\ntls_cert = \"{}\"\ntls_key = \"{}\"\n\
+pprof = {}\n",
+            d.name, toml_escape(&d.bind_addr), d.transport, toml_escape(&d.token), ports,
+            d.channel_size, d.heartbeat, d.mux_con, d.mux_session,
+            d.mux_version, d.mux_framesize, d.mux_recievebuffer,
+            d.mux_streambuffer, d.accept_udp, d.proxy_protocol,
+            d.keepalive, d.nodelay, d.sniffer, toml_escape(&d.sniffer_log),
+            d.web_port, d.log_level, d.skip_optz, d.mss,
+            d.so_rcvbuf, d.so_sndbuf,
+            toml_escape(&d.tls_cert), toml_escape(&d.tls_key), d.pprof)
     } else {
         format!(
 "# Backhaul client config - tunnel '{}' (created with the menu)\n# NOTE: this file contains a token; keep it private.\n[client]\n\
 remote_addr = \"{}\"\ntransport = \"{}\"\ntoken = \"{}\"\n\
-connection_pool = {}\naggressive_pool = false\nkeepalive_period = {}\n\
-nodelay = {}\nretry_interval = 3\ndial_timeout = 10\n\
-mux_version = 1\nmux_framesize = 32768\nmux_recievebuffer = 4194304\n\
-mux_streambuffer = 65536\naccept_udp = {}\nsniffer = false\nweb_port = {}\n\
-log_level = \"{}\"\nskip_optz = true\n",
+connection_pool = {}\naggressive_pool = {}\nmux_session = {}\n\
+mux_version = {}\nmux_framesize = {}\nmux_recievebuffer = {}\n\
+mux_streambuffer = {}\nkeepalive_period = {}\nnodelay = {}\n\
+retry_interval = {}\ndial_timeout = {}\nedge_ip = \"{}\"\n\
+accept_udp = {}\nsniffer = {}\nsniffer_log = \"{}\"\nweb_port = {}\n\
+log_level = \"{}\"\nskip_optz = {}\nmss = {}\nso_rcvbuf = {}\n\
+so_sndbuf = {}\npprof = {}\n",
             d.name, toml_escape(&join_host_port(&d.host, d.port)), d.transport,
-            toml_escape(&d.token), d.connection_pool, d.keepalive, d.nodelay,
-            d.accept_udp, d.web_port, d.log_level)
+            toml_escape(&d.token), d.connection_pool, d.aggressive_pool,
+            d.mux_session, d.mux_version, d.mux_framesize,
+            d.mux_recievebuffer, d.mux_streambuffer, d.keepalive, d.nodelay,
+            d.retry_interval, d.dial_timeout, toml_escape(&d.edge_ip),
+            d.accept_udp, d.sniffer, toml_escape(&d.sniffer_log), d.web_port,
+            d.log_level, d.skip_optz, d.mss, d.so_rcvbuf, d.so_sndbuf, d.pprof)
     }
 }
 fn draft_server_config(d: &Draft) -> ServerConfig {
     let mut cfg = Config::default();
     cfg.server = ServerConfig {
-        bind_addr: format!("0.0.0.0:{}", d.port),
+        bind_addr: d.bind_addr.clone(),
         transport: d.transport.clone(),
         token: d.token.clone(),
         nodelay: d.nodelay,
         keepalive_period: d.keepalive,
+        channel_size: d.channel_size,
+        log_level: d.log_level.clone(),
+        ports: d.ports.clone(),
+        pprof: d.pprof,
+        mux_session: d.mux_session,
+        mux_version: d.mux_version,
+        mux_framesize: d.mux_framesize,
+        mux_recievebuffer: d.mux_recievebuffer,
+        mux_streambuffer: d.mux_streambuffer,
+        sniffer: d.sniffer,
+        web_port: d.web_port,
+        sniffer_log: d.sniffer_log.clone(),
+        tls_cert: d.tls_cert.clone(),
+        tls_key: d.tls_key.clone(),
         heartbeat: d.heartbeat,
         mux_con: d.mux_con,
         accept_udp: d.accept_udp,
-        ports: d.ports.clone(),
-        tls_cert: d.tls_cert.clone(),
-        tls_key: d.tls_key.clone(),
-        web_port: d.web_port,
-        log_level: d.log_level.clone(),
-        ..Default::default()
+        skip_optz: d.skip_optz,
+        mss: d.mss,
+        so_rcvbuf: d.so_rcvbuf,
+        so_sndbuf: d.so_sndbuf,
+        proxy_protocol: d.proxy_protocol,
     };
     apply_defaults(&mut cfg);
     cfg.server
@@ -904,41 +958,181 @@ fn ask_int_range(ui: &Ui, question: &str, explanation: &str, default: i64,
         }
     }
 }
-fn ask_advanced(ui: &Ui, d: &mut Draft) -> Option<()> {
-    let want = ui.ask_yes_no("Do you want to change the advanced settings?",
-                             "if you choose no, sensible defaults will be used", false)?;
+fn ask_bool_param(ui: &Ui, name: &str, explanation: &str, current: bool) -> Option<bool> {
+    ui.ask_yes_no(&format!("{}?", name), explanation, current)
+}
+fn ask_string_param(ui: &Ui, name: &str, explanation: &str, current: &str) -> Option<String> {
+    loop {
+        let v = ui.ask(name, explanation, Some(current))?;
+        if !v.contains('"') && !v.contains(char::is_whitespace) {
+            return Some(v);
+        }
+        ui.err("Invalid value: no spaces or \" allowed");
+    }
+}
+/// Ask EVERY remaining parameter for this side, one by one, with an
+/// English explanation and the current/default value (Enter keeps
+/// it). Basic questions (name/transport/token/ports) are not
+/// repeated, except for a client created from a link, where
+/// transport/token can be overridden here.
+fn ask_advanced(ui: &Ui, d: &mut Draft, from_link: bool) -> Option<()> {
+    let want = ui.ask_yes_no("Advanced settings?",
+        "ask every parameter for this side one by one; Enter keeps the shown default/current value. Choose no to use defaults", false)?;
     if !want { return Some(()); }
+    ui.title("Advanced settings (Enter = keep shown value)");
+    if from_link {
+        // Parameters that came from the link; overriding is possible
+        // but they must still match the Iran server.
+        if let Some(t) = ask_transport(ui, Some(&d.transport.clone())) {
+            d.transport = t;
+        }
+        ui.note("token: Enter keeps the link token; only change it if the server token changed too");
+        loop {
+            let v = ui.ask("token", "tunnel password, must match the server exactly",
+                           Some(&masked_token(&d.token)))?;
+            if v == masked_token(&d.token) { break; }
+            if v.len() >= 8 && !v.contains(char::is_whitespace) && !v.contains('"') {
+                d.token = v;
+                break;
+            }
+            ui.err("Token is too weak or invalid: at least 8 characters, no spaces or \"");
+        }
+    }
     if d.role == "server" {
+        if let Ok((host, _)) = split_host_port(&d.bind_addr) {
+            d.bind_addr = join_host_port(&host, d.port);
+        } else {
+            d.bind_addr = format!("0.0.0.0:{}", d.port);
+        }
+        // bind_addr (full listen address; port part updates tunnel port)
+        loop {
+            let v = ui.ask("bind_addr",
+                "address and port this server listens on (0.0.0.0 = all interfaces)",
+                Some(&d.bind_addr.clone()))?;
+            match split_host_port(&v) {
+                Ok((host, port)) if valid_host(&host) || host == "0.0.0.0" || host == "::" => {
+                    if port != d.port && !tunnel_port_free(&d.transport, port) {
+                        ui.err(&format!("Port {} is already in use; enter a different bind_addr", port));
+                        continue;
+                    }
+                    d.bind_addr = v;
+                    d.port = port;
+                    break;
+                }
+                _ => ui.err("Invalid bind_addr, example: 0.0.0.0:3080"),
+            }
+        }
+        d.channel_size = ask_int_range(ui, "channel_size",
+            "tunnel/local queue size; excess connections are discarded", d.channel_size, 1, 1048576)?;
         d.heartbeat = ask_int_range(ui, "heartbeat (seconds)",
-            "how often a keepalive ping is sent, in seconds", d.heartbeat, 1, 3600)?;
+            "how often a control-channel keepalive ping is sent", d.heartbeat, 1, 3600)?;
         d.mux_con = ask_int_range(ui, "mux_con",
-            "maximum simultaneous connections per session", d.mux_con, 1, 1024)?;
+            "maximum simultaneous streams per mux session", d.mux_con, 1, 1024)?;
     } else {
+        // remote_addr (full Iran server address)
+        loop {
+            let cur = join_host_port(&d.host, d.port);
+            let v = ui.ask("remote_addr",
+                "Iran server address and tunnel port", Some(&cur))?;
+            match split_host_port(&v) {
+                Ok((host, port)) if valid_host(&host) => {
+                    d.host = host;
+                    d.port = port;
+                    break;
+                }
+                _ => ui.err("Invalid remote_addr, example: 1.2.3.4:3080 or example.com:3080"),
+            }
+        }
         d.connection_pool = ask_int_range(ui, "connection_pool",
-            "how many ready connections to keep to the server (more = higher speed)", d.connection_pool, 1, 256)?;
+            "how many ready connections to keep to the server (more can mean higher speed)", d.connection_pool, 1, 256)?;
+        d.aggressive_pool = ask_bool_param(ui, "aggressive_pool",
+            "actively maintain/refill the connection pool", d.aggressive_pool)?;
+    }
+    d.mux_session = ask_int_range(ui, "mux_session",
+        "number of mux sessions", d.mux_session, 1, 1024)?;
+    d.mux_version = ask_int_range(ui, "mux_version",
+        "SMUX protocol version, 1 or 2 (must match the other side)", d.mux_version, 1, 2)?;
+    d.mux_framesize = ask_int_range(ui, "mux_framesize",
+        "SMUX maximum frame size in bytes", d.mux_framesize, 1024, 16777216)?;
+    d.mux_recievebuffer = ask_int_range(ui, "mux_recievebuffer",
+        "SMUX receive buffer in bytes (original spelling)", d.mux_recievebuffer, 65536, 1073741824)?;
+    d.mux_streambuffer = ask_int_range(ui, "mux_streambuffer",
+        "SMUX per-stream buffer in bytes", d.mux_streambuffer, 1024, 1073741824)?;
+    if d.role == "server" {
+        d.accept_udp = ask_bool_param(ui, "accept_udp",
+            "also pass UDP traffic through the tunnel (mainly for tcp transport)", d.accept_udp)?;
+        d.proxy_protocol = ask_bool_param(ui, "proxy_protocol",
+            "send PROXY protocol v2 header with the real user IP (tcp/tcpmux/wsmux/wssmux)", d.proxy_protocol)?;
+    } else if d.transport == "tcp" || d.transport == "udpmux" {
+        d.accept_udp = ask_bool_param(ui, "accept_udp",
+            "also pass UDP traffic through the tunnel", d.accept_udp)?;
     }
     d.keepalive = ask_int_range(ui, "keepalive_period (seconds)",
-        "keeps idle connections alive", d.keepalive, 1, 3600)?;
-    d.nodelay = ui.ask_yes_no("Enable nodelay?",
-        "removes small delays; better for gaming and chat", d.nodelay)?;
-    if d.transport == "tcp" {
-        d.accept_udp = ui.ask_yes_no("Enable accept_udp?",
-            "also passes UDP traffic through the TCP tunnel", d.accept_udp)?;
+        "TCP keepalive interval; keeps idle connections alive", d.keepalive, 1, 3600)?;
+    d.nodelay = ask_bool_param(ui, "nodelay",
+        "TCP_NODELAY: remove small packet delays; better for gaming and chat", d.nodelay)?;
+    if d.role == "client" {
+        d.retry_interval = ask_int_range(ui, "retry_interval (seconds)",
+            "wait between reconnect attempts", d.retry_interval, 1, 3600)?;
+        d.dial_timeout = ask_int_range(ui, "dial_timeout (seconds)",
+            "how long to wait when connecting to the server", d.dial_timeout, 1, 600)?;
+        if ["ws", "wss", "wsmux", "wssmux"].contains(&d.transport.as_str()) {
+            loop {
+                let cur = if d.edge_ip.is_empty() { "none".to_string() } else { d.edge_ip.clone() };
+                let v = ui.ask("edge_ip",
+                    "CDN edge IP for ws/wss/wsmux/wssmux (none = not used)", Some(&cur))?;
+                if v.eq_ignore_ascii_case("none") || v.is_empty() {
+                    d.edge_ip = String::new();
+                    break;
+                }
+                if v.parse::<IpAddr>().is_ok() {
+                    d.edge_ip = v;
+                    break;
+                }
+                ui.err("Invalid edge_ip: enter an IP address or none");
+            }
+        }
     }
+    d.sniffer = ask_bool_param(ui, "sniffer",
+        "record connection/traffic statistics to the sniffer log", d.sniffer)?;
+    d.sniffer_log = ask_string_param(ui, "sniffer_log",
+        "file where sniffer statistics are written", &d.sniffer_log.clone())?;
     d.web_port = ask_int_range(ui, "web_port (0 = off)",
-        "web status page; it has no password, only enable it if you have a firewall", d.web_port, 0, 65535)?;
+        "web status page port; it has no password, only enable it behind a firewall", d.web_port, 0, 65535)?;
     if d.web_port > 0 {
         ui.note("Warning: the web UI has no password and listens on 0.0.0.0; make sure to firewall it");
     }
-    let levels = [("info", "normal"), ("warn", "warnings and errors only"),
-                  ("debug", "more detail for troubleshooting"), ("error", "errors only")];
-    if let Some(idx) = ui.choose("What should log_level be?", &levels, true) {
+    let levels = [("panic", "only panics"), ("fatal", "fatal errors"),
+                  ("error", "errors only"), ("warn", "warnings and errors"),
+                  ("info", "normal (recommended)"), ("debug", "more detail for troubleshooting"),
+                  ("trace", "maximum detail")];
+    ui.note(&format!("log_level: current is {}", d.log_level));
+    if let Some(idx) = ui.choose("log_level - how much detail in logs? (0 = keep current)", &levels, true) {
         d.log_level = levels[idx].0.to_string();
     }
+    d.skip_optz = ask_bool_param(ui, "skip_optz",
+        "skip automatic sysctl TCP tuning at startup", d.skip_optz)?;
+    d.mss = ask_int_range(ui, "mss (0 = system default)",
+        "TCP maximum segment size in bytes", d.mss, 0, 65535)?;
+    d.so_rcvbuf = ask_int_range(ui, "so_rcvbuf (0 = system default)",
+        "socket receive buffer in bytes", d.so_rcvbuf, 0, 1073741824)?;
+    d.so_sndbuf = ask_int_range(ui, "so_sndbuf (0 = system default)",
+        "socket send buffer in bytes", d.so_sndbuf, 0, 1073741824)?;
+    if d.role == "server" && (d.transport == "wss" || d.transport == "wssmux") {
+        // tls_cert / tls_key, with automatic self-signed option
+        if setup_tls_cert(ui, d).is_none() { return None; }
+    }
+    d.pprof = ask_bool_param(ui, "pprof",
+        "profiling for debugging; accepted in config but not run in this version", d.pprof)?;
     Some(())
 }
 fn setup_tls_cert(ui: &Ui, d: &mut Draft) -> Option<()> {
     if d.role != "server" || !(d.transport == "wss" || d.transport == "wssmux") {
+        return Some(());
+    }
+    if !d.tls_cert.is_empty() && !d.tls_key.is_empty()
+        && Path::new(&d.tls_cert).exists() && Path::new(&d.tls_key).exists() {
+        ui.note(&format!("tls_cert / tls_key: keeping existing certificate {}", d.tls_cert));
         return Some(());
     }
     ui.title("TLS certificate");
@@ -988,7 +1182,16 @@ fn setup_tls_cert(ui: &Ui, d: &mut Draft) -> Option<()> {
 }
 
 /// Save draft, create service, open firewall, start. Returns tunnel.
-fn finalize_tunnel(ui: &Ui, d: &Draft, start_now: bool, open_fw: bool) -> Option<Tunnel> {
+fn finalize_tunnel(ui: &Ui, d_in: &Draft, start_now: bool, open_fw: bool) -> Option<Tunnel> {
+    let mut owned = d_in.clone();
+    if owned.role == "server" {
+        if let Ok((host, _)) = split_host_port(&owned.bind_addr) {
+            owned.bind_addr = join_host_port(&host, owned.port);
+        } else {
+            owned.bind_addr = format!("0.0.0.0:{}", owned.port);
+        }
+    }
+    let d = &owned;
     if let Err(e) = ensure_dirs() { ui.err(&e); return None; }
     let mut t = Tunnel {
         name: d.name.clone(), role: d.role.clone(), transport: d.transport.clone(),
@@ -1055,6 +1258,10 @@ fn create_tunnel_wizard(ui: &Ui, role: &str) {
                         d.keepalive = data.keepalive_period;
                         d.accept_udp = data.accept_udp;
                         d.connection_pool = data.connection_pool;
+                        d.mux_version = data.mux_version;
+                        d.mux_framesize = data.mux_framesize;
+                        d.mux_recievebuffer = data.mux_recievebuffer;
+                        d.mux_streambuffer = data.mux_streambuffer;
                         ui.ok(&format!("Link read: server {}:{} transport {}",
                                        d.host, d.port, d.transport));
                         break;
@@ -1062,7 +1269,7 @@ fn create_tunnel_wizard(ui: &Ui, role: &str) {
                     Err(e) => ui.err(&format!("Invalid link ({}); paste it again", e)),
                 }
             }
-            if ask_advanced(ui, &mut d).is_none() { return; }
+            if ask_advanced(ui, &mut d, true).is_none() { return; }
             finish_create(ui, &d);
             return;
         }
@@ -1094,8 +1301,8 @@ fn create_tunnel_wizard(ui: &Ui, role: &str) {
         d.token = token;
         ui.note("Remember: the transport and token must match the server exactly");
     }
+    if ask_advanced(ui, &mut d, false).is_none() { return; }
     if setup_tls_cert(ui, &mut d).is_none() { return; }
-    if ask_advanced(ui, &mut d).is_none() { return; }
     finish_create(ui, &d);
 }
 /// Read the last lines of a tunnel log (fallback log file).
@@ -1238,6 +1445,7 @@ fn show_created_summary(ui: &Ui, d: &Draft, t: &Tunnel, started: bool, open_fw: 
     } else {
         println!("  Firewall: not needed on the client side");
     }
+    print_all_parameters(d);
     println!("  Status: {}", status);
     for line in &explanation {
         ui.note(line);
@@ -1246,6 +1454,56 @@ fn show_created_summary(ui: &Ui, d: &Draft, t: &Tunnel, started: bool, open_fw: 
         println!("  Link: {}", ui.c("1;32", &t.link));
         ui.note("Warning: this link contains the token, like a password. Do not share it publicly.");
     }
+}
+
+/// Print every chosen parameter for this side (summary).
+fn print_all_parameters(d: &Draft) {
+    println!("  All parameters:");
+    println!("    transport = {}", d.transport);
+    if d.role == "server" {
+        println!("    bind_addr = {}", d.bind_addr);
+        println!("    ports = {}", d.ports.join(", "));
+    } else {
+        println!("    remote_addr = {}", join_host_port(&d.host, d.port));
+    }
+    println!("    token = {}", masked_token(&d.token));
+    if d.role == "server" {
+        println!("    channel_size = {}", d.channel_size);
+        println!("    heartbeat = {}", d.heartbeat);
+        println!("    mux_con = {}", d.mux_con);
+    } else {
+        println!("    connection_pool = {}", d.connection_pool);
+        println!("    aggressive_pool = {}", d.aggressive_pool);
+    }
+    println!("    mux_session = {}", d.mux_session);
+    println!("    mux_version = {}", d.mux_version);
+    println!("    mux_framesize = {}", d.mux_framesize);
+    println!("    mux_recievebuffer = {}", d.mux_recievebuffer);
+    println!("    mux_streambuffer = {}", d.mux_streambuffer);
+    println!("    accept_udp = {}", d.accept_udp);
+    if d.role == "server" {
+        println!("    proxy_protocol = {}", d.proxy_protocol);
+    }
+    println!("    keepalive_period = {}", d.keepalive);
+    println!("    nodelay = {}", d.nodelay);
+    if d.role == "client" {
+        println!("    retry_interval = {}", d.retry_interval);
+        println!("    dial_timeout = {}", d.dial_timeout);
+        println!("    edge_ip = {}", if d.edge_ip.is_empty() { "(none)".to_string() } else { d.edge_ip.clone() });
+    }
+    println!("    sniffer = {}", d.sniffer);
+    println!("    sniffer_log = {}", d.sniffer_log);
+    println!("    web_port = {}", d.web_port);
+    println!("    log_level = {}", d.log_level);
+    println!("    skip_optz = {}", d.skip_optz);
+    println!("    mss = {}", d.mss);
+    println!("    so_rcvbuf = {}", d.so_rcvbuf);
+    println!("    so_sndbuf = {}", d.so_sndbuf);
+    if d.role == "server" {
+        println!("    tls_cert = {}", if d.tls_cert.is_empty() { "(none)".to_string() } else { d.tls_cert.clone() });
+        println!("    tls_key = {}", if d.tls_key.is_empty() { "(none)".to_string() } else { d.tls_key.clone() });
+    }
+    println!("    pprof = {}", d.pprof);
 }
 fn finish_create(ui: &Ui, d: &Draft) {
     ui.title("Tunnel summary");
@@ -1256,6 +1514,7 @@ fn finish_create(ui: &Ui, d: &Draft) {
     if d.role == "server" {
         println!("  Forwarded ports: {}", d.ports.join(", "));
     }
+    print_all_parameters(d);
     let Some(start_now) = ui.ask_yes_no("Start the tunnel now?",
         "a systemd service is created and will also start automatically after a server restart", true)
         else { return };
@@ -1317,6 +1576,21 @@ fn draft_from_tunnel(t: &Tunnel) -> Option<Draft> {
         d.tls_cert = cfg.server.tls_cert;
         d.tls_key = cfg.server.tls_key;
         if !cfg.server.log_level.is_empty() { d.log_level = cfg.server.log_level; }
+        if !cfg.server.bind_addr.is_empty() { d.bind_addr = cfg.server.bind_addr; }
+        if cfg.server.channel_size > 0 { d.channel_size = cfg.server.channel_size; }
+        if cfg.server.mux_session > 0 { d.mux_session = cfg.server.mux_session; }
+        if cfg.server.mux_version > 0 { d.mux_version = cfg.server.mux_version; }
+        if cfg.server.mux_framesize > 0 { d.mux_framesize = cfg.server.mux_framesize; }
+        if cfg.server.mux_recievebuffer > 0 { d.mux_recievebuffer = cfg.server.mux_recievebuffer; }
+        if cfg.server.mux_streambuffer > 0 { d.mux_streambuffer = cfg.server.mux_streambuffer; }
+        d.proxy_protocol = cfg.server.proxy_protocol;
+        d.sniffer = cfg.server.sniffer;
+        if !cfg.server.sniffer_log.is_empty() { d.sniffer_log = cfg.server.sniffer_log; }
+        d.skip_optz = cfg.server.skip_optz;
+        d.mss = cfg.server.mss;
+        d.so_rcvbuf = cfg.server.so_rcvbuf;
+        d.so_sndbuf = cfg.server.so_sndbuf;
+        d.pprof = cfg.server.pprof;
     } else {
         d.token = cfg.client.token;
         d.connection_pool = if cfg.client.connection_pool > 0 { cfg.client.connection_pool } else { 8 };
@@ -1325,6 +1599,22 @@ fn draft_from_tunnel(t: &Tunnel) -> Option<Draft> {
         d.accept_udp = cfg.client.accept_udp;
         d.web_port = cfg.client.web_port;
         if !cfg.client.log_level.is_empty() { d.log_level = cfg.client.log_level; }
+        d.aggressive_pool = cfg.client.aggressive_pool;
+        if cfg.client.mux_session > 0 { d.mux_session = cfg.client.mux_session; }
+        if cfg.client.mux_version > 0 { d.mux_version = cfg.client.mux_version; }
+        if cfg.client.mux_framesize > 0 { d.mux_framesize = cfg.client.mux_framesize; }
+        if cfg.client.mux_recievebuffer > 0 { d.mux_recievebuffer = cfg.client.mux_recievebuffer; }
+        if cfg.client.mux_streambuffer > 0 { d.mux_streambuffer = cfg.client.mux_streambuffer; }
+        if cfg.client.retry_interval > 0 { d.retry_interval = cfg.client.retry_interval; }
+        if cfg.client.dial_timeout > 0 { d.dial_timeout = cfg.client.dial_timeout; }
+        d.edge_ip = cfg.client.edge_ip;
+        d.sniffer = cfg.client.sniffer;
+        if !cfg.client.sniffer_log.is_empty() { d.sniffer_log = cfg.client.sniffer_log; }
+        d.skip_optz = cfg.client.skip_optz;
+        d.mss = cfg.client.mss;
+        d.so_rcvbuf = cfg.client.so_rcvbuf;
+        d.so_sndbuf = cfg.client.so_sndbuf;
+        d.pprof = cfg.client.pprof;
     }
     Some(d)
 }
@@ -1364,14 +1654,19 @@ fn edit_tunnel(ui: &Ui, t: &mut Tunnel) {
                                   Some(&d.host.clone())) else { return };
         d.host = host;
     }
+    if ask_advanced(ui, &mut d, false).is_none() { return; }
     if setup_tls_cert(ui, &mut d).is_none() { return; }
-    if ask_advanced(ui, &mut d).is_none() { return; }
     // close old firewall rules, write new config, reopen, restart
     fw_close(ui, &t.fw_cleanup);
     t.transport = d.transport.clone();
     t.port = d.port;
     t.host = d.host.clone();
     t.fw_cleanup = String::new();
+    if d.role == "server" {
+        if let Ok((host, _)) = split_host_port(&d.bind_addr) {
+            d.bind_addr = join_host_port(&host, d.port);
+        }
+    }
     if let Err(e) = fs::write(t.config_path(), draft_config_toml(&d)) {
         ui.err(&format!("Writing the config failed: {}", e));
         return;
@@ -1385,6 +1680,7 @@ fn edit_tunnel(ui: &Ui, t: &mut Tunnel) {
     }
     let _ = t.save_meta();
     ui.ok("New settings saved");
+    print_all_parameters(&d);
     if was_active {
         match start_tunnel(ui, t) {
             Ok(mode) => { t.mode = mode; let _ = t.save_meta(); }

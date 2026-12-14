@@ -3840,7 +3840,7 @@ fn temp_dir_unique(tag: &str) -> Result<std::path::PathBuf, String> {
 }
 
 // ---------------------------------------------------------------- main
-const VERSION: &str = "v0.9.0";
+const VERSION: &str = "v0.10.0";
 
 fn print_help(prog: &str) {
     println!("Backhaul {} (Rust reimplementation of Musixal/Backhaul, plus udpmux)

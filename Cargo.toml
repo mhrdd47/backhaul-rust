@@ -1,6 +1,6 @@
 [package]
 name = "backhaul"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 description = "Rust reimplementation of Musixal/Backhaul reverse tunnel (AGPL-3.0), plus udpmux transport"
 license = "AGPL-3.0-only"

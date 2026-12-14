@@ -1,7 +1,7 @@
 # Backhaul — Rust reimplementation
 
 A Rust reimplementation of [Musixal/Backhaul](https://github.com/Musixal/Backhaul)
-(v0.9.0), the reverse-tunneling tool for NAT/firewall traversal. It is a
+(v0.10.0), the reverse-tunneling tool for NAT/firewall traversal. It is a
 **single Rust binary** (`src/main.rs` core, `src/menu.rs` interactive
 menu) with **zero external crates** — it builds offline with a stock Rust toolchain. TLS
 for `wss`/`wssmux` is provided by `dlopen`-ing the system OpenSSL
@@ -60,8 +60,9 @@ Menu features:
   check, random or manual token, forwarded ports entered
   comma-separated (e.g. `444,443,8080`, `8443=443,53/udp`) with
   validation,
-  optional advanced settings (heartbeat, mux_con/connection_pool,
-  nodelay, accept_udp, web_port, log level), automatic self-signed
+  optional **advanced settings asking every parameter for that side**
+  (see the full list below; Enter keeps the shown default/current
+  value, invalid values re-prompt), automatic self-signed
   TLS cert for `wss`/`wssmux`, client import by pasting a
   `backhaul://` link or manual entry. Invalid input re-prompts.
 - **Automatic systemd service** per tunnel
@@ -74,8 +75,27 @@ Menu features:
 - Server creation shows the `backhaul://` link as text to copy to
   the Kharej side.
 - **Manage tunnels**: list, start/stop/restart, edit
-  (port/transport/token/ports via Q&A), logs, show link again,
-  delete.
+  (all parameters via Q&A), logs, show link again, delete.
+- **All parameters in the wizard** (basic questions first, then
+  "Advanced settings?"; a client created from a link can also
+  override parameters there; the final summary lists every chosen
+  parameter):
+  - Iran/server: `transport`, `bind_addr`, `ports`, `token`,
+    `channel_size`, `heartbeat`, `mux_con`, `mux_session`,
+    `mux_version`, `mux_framesize`, `mux_recievebuffer`,
+    `mux_streambuffer`, `accept_udp`, `proxy_protocol`,
+    `keepalive_period`, `nodelay`, `sniffer`, `sniffer_log`,
+    `web_port`, `log_level`, `skip_optz`, `mss`, `so_rcvbuf`,
+    `so_sndbuf`, `tls_cert`/`tls_key` (wss/wssmux only, automatic
+    self-signed option), `pprof` (accepted, not run).
+  - Kharej/client: `transport`, `remote_addr`, `token`,
+    `connection_pool`, `aggressive_pool`, `mux_session`,
+    `mux_version`, `mux_framesize`, `mux_recievebuffer`,
+    `mux_streambuffer`, `keepalive_period`, `nodelay`,
+    `retry_interval`, `dial_timeout`, `sniffer`, `sniffer_log`,
+    `web_port`, `log_level`, `skip_optz`, `mss`, `so_rcvbuf`,
+    `so_sndbuf`, `edge_ip` (ws/wss/wsmux/wssmux only),
+    `pprof` (accepted, not run).
 - **Status**: active or not, listening port, established
   connections (`ss`), traffic via systemd `IPAccounting` when
   available (labelled honestly when not).
