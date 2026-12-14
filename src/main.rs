@@ -27,6 +27,9 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod menu;
+mod qr;
+
 // ---------------------------------------------------------------- signals
 pub const SG_HB: u8 = 0;
 pub const SG_CHAN: u8 = 1;
@@ -3755,7 +3758,7 @@ mux_recievebuffer = {}\n\
 mux_streambuffer = {}\n\
 accept_udp = {}\n\
 sniffer = false\n\
-web_port = 2060\n\
+web_port = 0\n\
 log_level = \"info\"\n\
 skip_optz = true\n",
         toml_escape(addr_override.unwrap_or(&cfg.remote_addr)),
@@ -4633,12 +4636,13 @@ accept_udp = {}\nsniffer = false\nweb_port = 0\nlog_level = \"warn\"\nskip_optz 
 
 
 // ---------------------------------------------------------------- main
-const VERSION: &str = "v0.7.2";
+const VERSION: &str = "v0.8.0";
 
 fn print_help(prog: &str) {
     println!("Backhaul {} (Rust reimplementation of Musixal/Backhaul, plus udpmux)
 
 Usage:
+  {p}                                  open the interactive menu (Finglish TUI)
   {p} -c /path/to/config.toml          run server or client from config
   {p} -gen-token [length]              print a random token (default 48 chars)
   {p} -c server.toml -export-link -public-addr <ip-or-domain:port>
@@ -4684,6 +4688,17 @@ fn is_tty_stdin() -> bool {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let prog = args.first().cloned().unwrap_or_else(|| "backhaul".into());
+    // No arguments: interactive Finglish menu on a TTY (or when
+    // forced for tests); otherwise print help so scripts don't hang.
+    if args.len() == 1 {
+        let forced = std::env::var("BACKHAUL_MENU_FORCE").map(|v| v == "1").unwrap_or(false);
+        if forced || is_tty_stdin() {
+            menu::run_menu();
+            return;
+        }
+        print_help(&prog);
+        return;
+    }
     let mut config_path = String::new();
     let mut gen_token_len: Option<usize> = None;
     let mut export_link_flag = false;

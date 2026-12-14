@@ -1,9 +1,9 @@
 # Backhaul — Rust reimplementation
 
 A Rust reimplementation of [Musixal/Backhaul](https://github.com/Musixal/Backhaul)
-(v0.7.2), the reverse-tunneling tool for NAT/firewall traversal. It is a
-**single-file Rust program** (`src/main.rs`, ~5.0k lines) with **zero
-external crates** — it builds offline with a stock Rust toolchain. TLS
+(v0.8.0), the reverse-tunneling tool for NAT/firewall traversal. It is a
+**single Rust binary** (`src/main.rs` core, `src/menu.rs` interactive
+menu, `src/qr.rs` QR encoder) with **zero external crates** — it builds offline with a stock Rust toolchain. TLS
 for `wss`/`wssmux` is provided by `dlopen`-ing the system OpenSSL
 (`libssl.so.3`) at runtime, so the binary still runs for the other
 transports on machines without OpenSSL.
@@ -18,10 +18,10 @@ curl -fsSL https://raw.githubusercontent.com/mhrdd47/backhaul-rust/main/install.
 
 The installer downloads the prebuilt binary from
 [GitHub Releases](https://github.com/mhrdd47/backhaul-rust/releases)
-— release **v0.7.2** provides a ready-to-run **linux-amd64** binary
-(`backhaul-linux-amd64`), so installation on x86_64 takes seconds
-with no build. There is no arm64 release asset yet: on arm64 (and
-whenever no matching release binary is available) the installer
+— releases provide ready-to-run **linux-amd64** and **linux-arm64**
+binaries (`backhaul-linux-amd64` / `backhaul-linux-arm64`), so
+installation takes seconds with no build. Whenever no matching
+release binary is available, the installer
 automatically falls back to downloading the
 [source tarball](https://github.com/mhrdd47/backhaul-rust/archive/refs/heads/main.tar.gz),
 installing Rust via rustup if needed, and building from source.
@@ -33,6 +33,45 @@ ones), and prints the next steps.
 If the release provides a `checksums.txt` asset, the installer
 verifies the downloaded binary's SHA-256 against it and aborts on
 mismatch; if no checksums file is present it warns and continues.
+
+## Interactive menu (Finglish TUI, new in v0.8.0)
+
+Run `backhaul` with **no arguments** on a terminal and a full
+interactive menu opens (menu language is Finglish — Persian in Latin
+script). Everything can be configured from the menu with Q&A prompts
+and an explanation beside every setting; all CLI flags below keep
+working unchanged, and with no TTY the program prints help instead
+of opening the menu.
+
+Menu features:
+
+- **Create tunnel** wizard: role (server/Iran entry side vs
+  client/Kharej service side), custom tunnel name, transport picker
+  (all 8 transports, each explained), tunnel port with free-port
+  check, random or manual token, forwarded ports with validation,
+  optional advanced settings (heartbeat, mux_con/connection_pool,
+  nodelay, accept_udp, web_port, log level), automatic self-signed
+  TLS cert for `wss`/`wssmux`, client import by pasting a
+  `backhaul://` link or manual entry. Invalid input re-prompts.
+- **Automatic systemd service** per tunnel
+  (`backhaul-<name>.service`, `Restart=always`, enabled at boot);
+  without systemd it falls back to a background process and says so.
+  Unlimited tunnels. Configs live in `/etc/backhaul/` (root) or
+  `~/.config/backhaul/` (override: `BACKHAUL_HOME`).
+- **Automatic firewall opening** for server tunnels
+  (ufw/firewalld/iptables/nftables), removed again on delete.
+- Server creation shows the `backhaul://` link **and a QR code** of
+  it in the terminal (built-in QR encoder, zero crates).
+- **Manage tunnels**: list, start/stop/restart, edit
+  (port/transport/token/ports via Q&A), logs, show link+QR, delete.
+- **Status**: active or not, listening port, established
+  connections (`ss`), traffic via systemd `IPAccounting` when
+  available (labelled honestly when not).
+- **Protocol test**, **random token**, **scheduled daily restart**
+  (systemd timer, Q&A for the time), **backup/restore** of all
+  tunnels to/from a `tar.gz`, **self-update** from GitHub Releases
+  with checksum verification, internal **help**, and **full
+  uninstall** with double confirmation.
 
 ## Quick start
 
