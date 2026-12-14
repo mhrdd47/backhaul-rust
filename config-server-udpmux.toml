@@ -1,0 +1,17 @@
+# udpmux example (transport added in the Rust version; not in the
+# original Go Backhaul). One UDP socket multiplexes reliable streams
+# (for TCP ports) and native UDP datagram flows.
+[server]
+bind_addr = "0.0.0.0:3080"
+transport = "udpmux"
+token = "your_token"
+heartbeat = 10
+mux_con = 64
+web_port = 2060
+sniffer = false
+log_level = "info"
+skip_optz = true
+ports = [
+    "443",        # forwarded as reliable udpmux stream (TCP) + UDP flow
+    "51820",      # e.g. WireGuard-style UDP service, forwarded natively
+]
