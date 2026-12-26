@@ -753,7 +753,9 @@ fn splice(a: Box<dyn Duplex>, b: Box<dyn Duplex>, usage: &Usage, port: u16, prox
     let _ = t.join();
 }
 fn copy_dir(mut from: Box<dyn Duplex>, mut to: Box<dyn Duplex>, usage: &Usage, port: u16) {
-    let mut buf = vec![0u8; 16 * 1024];
+    // 64KB splice buffer (Option C, was 16KB): fewer read/write
+    // syscalls and smux lock/notify cycles per byte moved
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         match from.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -832,15 +834,77 @@ fn resolve_host_port(addr: &str) -> io::Result<Vec<SocketAddr>> {
     Ok(a.to_socket_addrs()?.collect())
 }
 fn dial_tcp(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    dial_tcp_opts(addr, timeout, 0, 0, 0)
+}
+// Like dial_tcp, but SO_RCVBUF/SO_SNDBUF/TCP_MAXSEG are set on the socket
+// BEFORE connect (original's dialer Control hook), so window scaling is
+// negotiated for the large buffer and receive autotuning is not locked
+// to the small initial buffer by a post-connect setsockopt.
+fn dial_tcp_opts(addr: &str, timeout: Duration, rcv: i64, snd: i64, mss: i64) -> io::Result<TcpStream> {
     let addrs = resolve_host_port(addr)?;
     let mut last: Option<io::Error> = None;
     for a in addrs {
-        match TcpStream::connect_timeout(&a, timeout) {
+        match dial_one_opts(&a, timeout, rcv, snd, mss) {
             Ok(s) => return Ok(s),
             Err(e) => last = Some(e),
         }
     }
     Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no address")))
+}
+fn dial_one_opts(a: &SocketAddr, timeout: Duration, rcv: i64, snd: i64, mss: i64) -> io::Result<TcpStream> {
+    #[repr(C)]
+    struct PollFd { fd: RawFd, events: i16, revents: i16 }
+    extern "C" {
+        fn socket(domain: i32, ty: i32, proto: i32) -> RawFd;
+        fn connect(fd: RawFd, addr: *const u8, len: u32) -> i32;
+        fn close(fd: RawFd) -> i32;
+        fn fcntl(fd: RawFd, cmd: i32, arg: i32) -> i32;
+        fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: i32) -> i32;
+        fn getsockopt(fd: RawFd, level: i32, opt: i32, val: *mut i32, len: *mut u32) -> i32;
+    }
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const O_NONBLOCK: i32 = 0o4000;
+    const EINPROGRESS: i32 = 115;
+    unsafe {
+        let domain = if a.is_ipv4() { 2 } else { 10 };
+        let fd = socket(domain, 1, 0);
+        if fd < 0 { return Err(io::Error::last_os_error()); }
+        // buffers/mss before connect, like the original
+        apply_sock_opts(fd, rcv, snd, mss, 0);
+        let flags = fcntl(fd, F_GETFL, 0);
+        if flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 {
+            let e = io::Error::last_os_error();
+            close(fd);
+            return Err(e);
+        }
+        let (storage, len) = sockaddr_bytes(a);
+        if connect(fd, storage.as_ptr(), len) != 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(EINPROGRESS) {
+                close(fd);
+                return Err(e);
+            }
+            let mut pfd = PollFd { fd, events: 0x4 /* POLLOUT */, revents: 0 };
+            let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+            if poll(&mut pfd, 1, ms) <= 0 {
+                close(fd);
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timeout"));
+            }
+            let mut so_err: i32 = 0;
+            let mut olen: u32 = 4;
+            if getsockopt(fd, sys::SOL_SOCKET, 4 /* SO_ERROR */, &mut so_err, &mut olen) != 0 || so_err != 0 {
+                close(fd);
+                return Err(io::Error::from_raw_os_error(if so_err != 0 { so_err } else { io::Error::last_os_error().raw_os_error().unwrap_or(1) }));
+            }
+        }
+        if fcntl(fd, F_SETFL, flags) < 0 {
+            let e = io::Error::last_os_error();
+            close(fd);
+            return Err(e);
+        }
+        Ok(TcpStream::from_raw_fd(fd))
+    }
 }
 fn bind_tcp(addr: &str, rcv: i64, snd: i64, mss: i64, keepalive: i64, nodelay: bool) -> io::Result<TcpListener> {
     // manual socket for SO_REUSEADDR/REUSEPORT + buffers like Go listener
@@ -1130,23 +1194,25 @@ struct WsInner {
     closed: AtomicBool,
 }
 struct WsReadState {
-    buf: VecDeque<u8>,
+    buf: StreamBuf,
     frag_opcode: u8,
     frag: Vec<u8>,
 }
 impl WsStream {
     fn new(conn: Box<dyn Duplex>, is_client: bool) -> WsStream {
         WsStream { inner: Arc::new(WsInner { conn, is_client,
-            read_state: Mutex::new(WsReadState { buf: VecDeque::new(), frag_opcode: 0, frag: Vec::new() }),
+            read_state: Mutex::new(WsReadState { buf: StreamBuf::default(), frag_opcode: 0, frag: Vec::new() }),
             write_mu: Mutex::new(()), closed: AtomicBool::new(false) }) }
     }
     fn raw_dup(&self) -> io::Result<Box<dyn Duplex>> { self.inner.conn.dup() }
     // Read one complete message (opcode, payload); ping answered, pong skipped.
     fn read_message(&self) -> io::Result<(u8, Vec<u8>)> {
         let mut st = self.inner.read_state.lock().unwrap();
-        if !st.buf.is_empty() {
+        if st.buf.len > 0 {
             // stream-mode leftovers should not happen before read_message use
-            let v: Vec<u8> = st.buf.drain(..).collect();
+            let mut v = vec![0u8; st.buf.len];
+            let mut recycle = Vec::new();
+            st.buf.drain_into(&mut v, &mut recycle);
             return Ok((2, v));
         }
         let mut conn = self.inner.conn.dup()?;
@@ -1243,17 +1309,16 @@ impl Read for WsStream {
         loop {
             {
                 let mut st = self.inner.read_state.lock().unwrap();
-                if !st.buf.is_empty() {
-                    let n = buf.len().min(st.buf.len());
-                    for slot in &mut buf[..n] { *slot = st.buf.pop_front().unwrap(); }
-                    return Ok(n);
+                if st.buf.len > 0 {
+                    let mut recycle = Vec::new();
+                    return Ok(st.buf.drain_into(buf, &mut recycle));
                 }
             }
             match self.read_message() {
                 Ok((_, payload)) => {
                     if payload.is_empty() { continue; }
                     let mut st = self.inner.read_state.lock().unwrap();
-                    st.buf.extend(payload);
+                    st.buf.push(payload);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => return Err(e),
                 Err(_) => return Ok(0),
@@ -1313,8 +1378,10 @@ fn ws_dial(remote_addr: &str, edge_ip: &str, path: &str, token: &str, secure: bo
 }
 fn ws_dial_once(dial_addr: &str, host_addr: &str, path: &str, token: &str, secure: bool,
                 timeout: Duration, nodelay: bool, keepalive: i64, rcv: i64, snd: i64, user_id: u32) -> io::Result<WsStream> {
-    let tcp = dial_tcp(dial_addr, timeout)?;
-    tune_tcp_stream(&tcp, nodelay, keepalive, rcv, snd, 0);
+    // buffers before connect (original dialer Control hook); setting them
+    // after connect locks a small receive window for the whole session
+    let tcp = dial_tcp_opts(dial_addr, timeout, rcv, snd, 0)?;
+    tune_tcp_stream(&tcp, nodelay, keepalive, 0, 0, 0);
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(45)));
     let conn: Box<dyn Duplex> = if secure {
         let host = host_addr.rsplit_once(':').map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']')).unwrap_or("");
@@ -1399,14 +1466,71 @@ pub struct SmuxConfig {
     pub max_receive_buffer: usize,
     pub max_stream_buffer: usize,
 }
+// Per-stream receive buffer as a queue of whole frame payloads
+// (Option C, 2026-12-26). The previous VecDeque<u8> was filled with
+// `extend(payload)` and drained with `pop_front()` per byte, so every
+// byte paid two byte-at-a-time loops. Here the payload Vec is moved
+// into the queue untouched (zero copy on receive) and reads copy out
+// in blocks with copy_from_slice; fully consumed chunk buffers are
+// returned to the session pool for reuse as future payload buffers.
+#[derive(Default)]
+struct StreamBuf {
+    chunks: VecDeque<Vec<u8>>,
+    head: usize, // consumed offset into chunks.front()
+    len: usize,  // total buffered bytes
+}
+impl StreamBuf {
+    fn push(&mut self, chunk: Vec<u8>) {
+        self.len += chunk.len();
+        self.chunks.push_back(chunk);
+    }
+    // Copy up to out.len() bytes into out; exhausted chunk buffers are
+    // cleared and appended to `recycle` for the caller to pool.
+    fn drain_into(&mut self, out: &mut [u8], recycle: &mut Vec<Vec<u8>>) -> usize {
+        let mut done = 0;
+        while done < out.len() {
+            let Some(front) = self.chunks.front() else { break };
+            let avail = front.len() - self.head;
+            if avail == 0 {
+                let mut chunk = self.chunks.pop_front().unwrap();
+                chunk.clear();
+                recycle.push(chunk);
+                self.head = 0;
+                continue;
+            }
+            let n = avail.min(out.len() - done);
+            out[done..done + n].copy_from_slice(&front[self.head..self.head + n]);
+            self.head += n;
+            done += n;
+            if self.head == front.len() {
+                let mut chunk = self.chunks.pop_front().unwrap();
+                chunk.clear();
+                recycle.push(chunk);
+                self.head = 0;
+            }
+        }
+        self.len -= done;
+        done
+    }
+}
 struct SmuxStreamState {
-    buf: Mutex<VecDeque<u8>>,
+    buf: Mutex<StreamBuf>,
     cv: Condvar,
     fin: AtomicBool,
     consumed: AtomicU64,
-    upd_sent: AtomicU64,
+    upd_sent: AtomicU64, // last consumed total reported to peer (v2)
+    upd_recv: AtomicU64, // last consumed total peer reported to us (v2)
     credit: Mutex<i64>,
     credit_cv: Condvar,
+}
+impl SmuxStreamState {
+    fn new(window: i64) -> Arc<SmuxStreamState> {
+        Arc::new(SmuxStreamState {
+            buf: Mutex::new(StreamBuf::default()), cv: Condvar::new(), fin: AtomicBool::new(false),
+            consumed: AtomicU64::new(0), upd_sent: AtomicU64::new(0), upd_recv: AtomicU64::new(0),
+            credit: Mutex::new(window), credit_cv: Condvar::new(),
+        })
+    }
 }
 pub struct SmuxSession {
     writer: Mutex<Box<dyn Duplex>>,
@@ -1416,12 +1540,68 @@ pub struct SmuxSession {
     closed: AtomicBool,
     accept_tx: mpsc::Sender<SmuxStream>,
     last_recv: Mutex<Instant>,
+    // Reused payload buffers (capped): the session reader takes one per
+    // frame, stream readers return exhausted chunks here.
+    buf_pool: Mutex<Vec<Vec<u8>>>,
+    // Per-stream flow control (2026-12-26): total bytes buffered across
+    // all streams of this session, xtaci/smux token-bucket style. The
+    // session reader never blocks on one full stream (that was
+    // head-of-line blocking: a slow consumer stalled every sibling
+    // stream sharing the session); it only pauses when the session-wide
+    // hard cap is reached, which bounds memory. In v1 there is no wire
+    // flow control, so a frame already read cannot be refused without
+    // corrupting its stream -- non-blocking dispatch therefore requires
+    // buffering, and only the session cap can apply backpressure (via
+    // the underlying TCP window, exactly like xtaci's bucket running
+    // dry). mux_streambuffer (64KB) is NOT used as a v1 per-stream cap:
+    // at ~70ms RTT that would cap each stream near 7 Mbit/s.
+    recv_total: AtomicUsize,
+    recv_lock: Mutex<()>,
+    recv_cv: Condvar,
 }
 pub struct SmuxStream {
     session: Arc<SmuxSession>,
     id: u32,
     state: Arc<SmuxStreamState>,
     fin_sent: AtomicBool,
+}
+// Buffered reader for the session frame loop (Option C): one large
+// read serves many frame headers+payloads instead of two read_exact
+// syscalls (or SSL_read calls) per frame. Wire format unchanged.
+struct FrameReader {
+    inner: Box<dyn Duplex>,
+    buf: Vec<u8>,
+    pos: usize,
+    end: usize,
+}
+impl FrameReader {
+    fn new(inner: Box<dyn Duplex>) -> FrameReader {
+        FrameReader { inner, buf: vec![0u8; 256 * 1024], pos: 0, end: 0 }
+    }
+    fn read_exact(&mut self, out: &mut [u8]) -> io::Result<()> {
+        let mut done = 0;
+        while done < out.len() {
+            if self.pos < self.end {
+                let n = (self.end - self.pos).min(out.len() - done);
+                out[done..done + n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                done += n;
+                continue;
+            }
+            if out.len() - done >= self.buf.len() / 2 {
+                // large remainder with an empty buffer: read straight
+                // into the destination, no extra copy
+                self.inner.read_exact(&mut out[done..])?;
+                break;
+            }
+            self.pos = 0;
+            self.end = self.inner.read(&mut self.buf)?;
+            if self.end == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "smux eof"));
+            }
+        }
+        Ok(())
+    }
 }
 impl SmuxSession {
     fn new(conn: Box<dyn Duplex>, cfg: SmuxConfig, is_client_role: bool) -> (Arc<SmuxSession>, mpsc::Receiver<SmuxStream>) {
@@ -1433,6 +1613,10 @@ impl SmuxSession {
             next_id: AtomicU32::new(if is_client_role { 1 } else { 0 }),
             cfg, closed: AtomicBool::new(false), accept_tx: tx,
             last_recv: Mutex::new(Instant::now()),
+            buf_pool: Mutex::new(Vec::new()),
+            recv_total: AtomicUsize::new(0),
+            recv_lock: Mutex::new(()),
+            recv_cv: Condvar::new(),
         });
         let s = session.clone();
         thread::spawn(move || s.read_loop(reader));
@@ -1449,6 +1633,37 @@ impl SmuxSession {
         });
         (session, rx)
     }
+    // mux_streambuffer is the xtaci/smux per-stream window. In v2 it is
+    // the flow-control credit (initial credit + UPD window field); it
+    // was previously hardcoded to 262144. In v1 there is no wire flow
+    // control, so it cannot cap a stream without head-of-line blocking
+    // the whole session at 64KB/stream (fatal at ~70ms RTT); v1
+    // backpressure stays at mux_recievebuffer per stream, as before.
+    fn window(&self) -> i64 {
+        (self.cfg.max_stream_buffer as i64).max(65536)
+    }
+    // Session-wide receive hard cap: mux_recievebuffer is xtaci's
+    // session token bucket (4MB default across all streams). We allow
+    // 4x that buffered before pausing the reader, so one slow stream
+    // (which alone may hold mux_recievebuffer) cannot starve siblings
+    // of dispatch, while worst-case memory stays bounded per session.
+    fn recv_cap(&self) -> usize {
+        self.cfg.max_receive_buffer.max(1 << 20).saturating_mul(4)
+    }
+    fn take_buf(&self, len: usize) -> Vec<u8> {
+        let mut buf = self.buf_pool.lock().unwrap().pop().unwrap_or_default();
+        buf.clear();
+        buf.resize(len, 0);
+        buf
+    }
+    fn recycle_bufs(&self, bufs: Vec<Vec<u8>>) {
+        if bufs.is_empty() { return; }
+        let mut pool = self.buf_pool.lock().unwrap();
+        for buf in bufs {
+            if pool.len() >= 128 { break; }
+            pool.push(buf);
+        }
+    }
     fn close(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
             if let Ok(w) = self.writer.lock() { w.shutdown_both(); }
@@ -1458,35 +1673,55 @@ impl SmuxSession {
                 st.cv.notify_all();
                 st.credit_cv.notify_all();
             }
+            self.recv_cv.notify_all();
         }
     }
     fn write_frame(&self, cmd: u8, sid: u32, payload: &[u8]) -> io::Result<()> {
-        let mut hdr = [0u8; 8];
-        hdr[0] = self.cfg.version;
-        hdr[1] = cmd;
-        hdr[2..4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
-        hdr[4..8].copy_from_slice(&sid.to_le_bytes());
-        let mut w = self.writer.lock().unwrap();
-        w.write_all(&hdr)?;
-        if !payload.is_empty() { w.write_all(payload)?; }
-        w.flush()
+        // header+payload in a single write (original smux does one write);
+        // separate writes under TCP_NODELAY sent the 8-byte header as its
+        // own small segment. The frame buffer is a reused thread-local
+        // scratch (Option C): no allocation per frame in steady state.
+        thread_local! {
+            static FRAME_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        FRAME_SCRATCH.with(|cell| {
+            let mut frame = cell.borrow_mut();
+            frame.clear();
+            frame.reserve(8 + payload.len());
+            frame.push(self.cfg.version);
+            frame.push(cmd);
+            frame.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            frame.extend_from_slice(&sid.to_le_bytes());
+            frame.extend_from_slice(payload);
+            let mut w = self.writer.lock().unwrap();
+            w.write_all(&frame)?;
+            w.flush()
+        })
     }
     fn open_stream(self: &Arc<Self>) -> io::Result<SmuxStream> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "smux session closed"));
         }
         let id = self.next_id.fetch_add(2, Ordering::SeqCst);
-        let state = Arc::new(SmuxStreamState {
-            buf: Mutex::new(VecDeque::new()), cv: Condvar::new(), fin: AtomicBool::new(false),
-            consumed: AtomicU64::new(0), upd_sent: AtomicU64::new(0),
-            credit: Mutex::new(262144), credit_cv: Condvar::new(),
-        });
+        let state = SmuxStreamState::new(self.window());
         self.streams.lock().unwrap().insert(id, state.clone());
         self.write_frame(0, id, &[])?;
         Ok(SmuxStream { session: self.clone(), id, state, fin_sent: AtomicBool::new(false) })
     }
-    fn read_loop(self: Arc<Self>, mut reader: Box<dyn Duplex>) {
+    fn read_loop(self: Arc<Self>, reader: Box<dyn Duplex>) {
+        let mut reader = FrameReader::new(reader);
         loop {
+            // Session token bucket (xtaci style): pause reading only
+            // when total buffered bytes across ALL streams hit the hard
+            // cap; TCP then backpressures the sender. A single full
+            // stream never pauses dispatch to its siblings.
+            while self.recv_total.load(Ordering::Relaxed) >= self.recv_cap()
+                && !self.closed.load(Ordering::Relaxed) {
+                let guard = self.recv_lock.lock().unwrap();
+                let _ = self.recv_cv.wait_timeout(guard, Duration::from_millis(100)).unwrap();
+            }
+            if self.closed.load(Ordering::Relaxed) { break; }
             let mut hdr = [0u8; 8];
             if reader.read_exact(&mut hdr).is_err() { break; }
             *self.last_recv.lock().unwrap() = Instant::now();
@@ -1494,16 +1729,13 @@ impl SmuxSession {
             let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
             let sid = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
             if ver != self.cfg.version { break; }
-            let mut payload = vec![0u8; len];
+            // payload buffer reused from the session pool (Option C)
+            let mut payload = self.take_buf(len);
             if len > 0 && reader.read_exact(&mut payload).is_err() { break; }
             match cmd {
-                3 => {} // NOP
+                3 => { self.recycle_bufs(vec![payload]); } // NOP
                 0 => { // SYN
-                    let state = Arc::new(SmuxStreamState {
-                        buf: Mutex::new(VecDeque::new()), cv: Condvar::new(), fin: AtomicBool::new(false),
-                        consumed: AtomicU64::new(0), upd_sent: AtomicU64::new(0),
-                        credit: Mutex::new(262144), credit_cv: Condvar::new(),
-                    });
+                    let state = SmuxStreamState::new(self.window());
                     let existed = {
                         let mut map = self.streams.lock().unwrap();
                         if map.contains_key(&sid) { true } else { map.insert(sid, state.clone()); false }
@@ -1512,31 +1744,35 @@ impl SmuxSession {
                         let stream = SmuxStream { session: self.clone(), id: sid, state, fin_sent: AtomicBool::new(false) };
                         let _ = self.accept_tx.send(stream);
                     }
+                    self.recycle_bufs(vec![payload]);
                 }
                 1 => { // FIN
                     if let Some(st) = self.streams.lock().unwrap().get(&sid).cloned() {
                         st.fin.store(true, Ordering::SeqCst);
                         st.cv.notify_all();
                     }
+                    self.recycle_bufs(vec![payload]);
                 }
                 2 => { // PSH
                     if let Some(st) = self.streams.lock().unwrap().get(&sid).cloned() {
-                        // Receive-buffer backpressure: block the session
-                        // reader until the stream consumer drains, instead
-                        // of dropping bytes (dropping corrupts the stream;
-                        // matches xtaci/smux session-buffer behaviour, at
-                        // the cost of head-of-line blocking per session).
-                        let limit = self.cfg.max_receive_buffer.max(1 << 20);
+                        // Per-stream dispatch, never blocking: queue the
+                        // payload on its own stream and move on to the
+                        // next frame, even if this stream's consumer is
+                        // slow and its queue is already over
+                        // mux_recievebuffer. The old code waited here
+                        // for that one consumer, stalling every sibling
+                        // stream in the session (head-of-line blocking).
+                        // Backpressure is session-wide only: recv_total
+                        // accounting + the bucket pause at the top of
+                        // the loop bound total memory.
+                        self.recv_total.fetch_add(payload.len(), Ordering::Relaxed);
                         let mut buf = st.buf.lock().unwrap();
-                        while !buf.is_empty() && buf.len() + payload.len() > limit
-                            && !st.fin.load(Ordering::Relaxed)
-                            && !self.closed.load(Ordering::Relaxed) {
-                            let (g, _) = st.cv.wait_timeout(buf, Duration::from_millis(100)).unwrap();
-                            buf = g;
-                        }
-                        buf.extend(payload);
+                        // move the whole payload chunk in, no copy
+                        buf.push(payload);
                         drop(buf);
                         st.cv.notify_all();
+                    } else {
+                        self.recycle_bufs(vec![payload]);
                     }
                 }
                 4 => { // UPD (v2)
@@ -1544,14 +1780,17 @@ impl SmuxSession {
                         let consumed = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as i64;
                         if let Some(st) = self.streams.lock().unwrap().get(&sid).cloned() {
                             let mut credit = st.credit.lock().unwrap();
-                            // peer reports total consumed; credit = window + consumed - sent
-                            // tracked incrementally: store last consumed in upd_sent field reuse
-                            let prev = st.upd_sent.swap(consumed as u64, Ordering::SeqCst) as i64;
+                            // peer reports total consumed; credit grows by
+                            // the newly consumed amount. (This used to
+                            // reuse upd_sent, conflating both directions
+                            // and deadlocking v2 at small windows.)
+                            let prev = st.upd_recv.swap(consumed as u64, Ordering::SeqCst) as i64;
                             if consumed > prev { *credit += consumed - prev; }
                             drop(credit);
                             st.credit_cv.notify_all();
                         }
                     }
+                    self.recycle_bufs(vec![payload]);
                 }
                 _ => break,
             }
@@ -1563,19 +1802,30 @@ impl Read for SmuxStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut guard = self.state.buf.lock().unwrap();
         loop {
-            if !guard.is_empty() {
-                let n = buf.len().min(guard.len());
-                for slot in &mut buf[..n] { *slot = guard.pop_front().unwrap(); }
+            if guard.len > 0 {
+                // block copy out of the chunk queue (Option C); the
+                // old code popped one byte at a time
+                let mut recycle = Vec::new();
+                let n = guard.drain_into(buf, &mut recycle);
                 drop(guard);
-                self.state.cv.notify_all(); // wake PSH backpressure waiter
+                self.session.recycle_bufs(recycle);
+                // Return tokens to the session bucket; wake the reader
+                // only when this drain crossed back under the hard cap
+                // (it also has a 100ms wait_timeout backstop).
+                let cap = self.session.recv_cap();
+                let before = self.session.recv_total.fetch_sub(n, Ordering::Relaxed);
+                if before >= cap && before - n < cap {
+                    self.session.recv_cv.notify_all();
+                }
                 let total = self.state.consumed.fetch_add(n as u64, Ordering::SeqCst) + n as u64;
                 if self.session.cfg.version == 2 {
                     let last = self.state.upd_sent.load(Ordering::SeqCst);
                     if total - last >= 32768 {
                         self.state.upd_sent.store(total, Ordering::SeqCst);
-                        let mut p = Vec::with_capacity(8);
-                        p.extend_from_slice(&(total as u32).to_le_bytes());
-                        p.extend_from_slice(&262144u32.to_le_bytes());
+                        let mut p = [0u8; 8];
+                        p[0..4].copy_from_slice(&(total as u32).to_le_bytes());
+                        // UPD window = mux_streambuffer (was hardcoded)
+                        p[4..8].copy_from_slice(&(self.session.window() as u32).to_le_bytes());
                         let _ = self.session.write_frame(4, self.id, &p);
                     }
                 }
@@ -2610,7 +2860,8 @@ fn server_once_inner(ctx: &Arc<ServerCtx>, local_rx: Arc<Mutex<mpsc::Receiver<Lo
             control
         }
         Transport::Ws | Transport::Wss | Transport::WsMux | Transport::WssMux => {
-            let listener = bind_tcp(&cfg.bind_addr, 0, 0, 0, cfg.keepalive_period, cfg.nodelay)
+            let listener = bind_tcp(&cfg.bind_addr, cfg.so_rcvbuf, cfg.so_sndbuf, cfg.mss,
+                                    cfg.keepalive_period, cfg.nodelay)
                 .map_err(|e| format!("failed to listen on {}: {}", cfg.bind_addr, e))?;
             logf!(ctx.logger, info, "{} server starting, listening on {}", transport.name(), cfg.bind_addr);
             ctx.logger.info(format!("waiting for {} control channel connection", transport.name()));
@@ -2630,7 +2881,8 @@ fn server_once_inner(ctx: &Arc<ServerCtx>, local_rx: Arc<Mutex<mpsc::Receiver<Lo
                                 let session_tx = session_tx.clone();
                                 let control_tx = control_tx.clone();
                                 thread::spawn(move || {
-                                    tune_tcp_stream(&stream, ctx.cfg.nodelay, ctx.cfg.keepalive_period, 0, 0, 0);
+                                    tune_tcp_stream(&stream, ctx.cfg.nodelay, ctx.cfg.keepalive_period,
+                                                    ctx.cfg.so_rcvbuf, ctx.cfg.so_sndbuf, ctx.cfg.mss);
                                     let conn: Box<dyn Duplex> = if transport.is_secure() {
                                         match tls::server(stream, &ctx.cfg.tls_cert, &ctx.cfg.tls_key) {
                                             Ok(t) => Box::new(t),
@@ -2833,9 +3085,15 @@ fn server_once_inner(ctx: &Arc<ServerCtx>, local_rx: Arc<Mutex<mpsc::Receiver<Lo
 
     // handle loops
     if transport.is_mux() {
-        // sessions pull local conns, mux_con streams per session
+        // sessions pull local conns, mux_con streams per session.
+        // WS mux: one dispatcher loop spawns a handler (mux_con workers)
+        // per session as it arrives, like the original's handleLoop ->
+        // go handleSession, so every pool session is handled promptly
+        // instead of queueing behind 4 fixed handler threads contending
+        // on session_rx. tcpmux keeps its existing 4 handler threads.
         let session_rx = Arc::new(Mutex::new(session_rx));
-        for _ in 0..4 {
+        let handlers = if transport == Transport::TcpMux { 4 } else { 1 };
+        for _ in 0..handlers {
             let ctx = ctx.clone();
             let local_rx = local_rx.clone();
             let session_rx = session_rx.clone();
@@ -3163,8 +3421,11 @@ fn client_dial_tunnel(ctx: &Arc<ClientCtx>) {
         }
         Transport::Ws | Transport::Wss | Transport::WsMux | Transport::WssMux => {
             let secure = ctx.transport.is_secure();
-            let (rcv, snd) = if ctx.transport.is_mux() { (2 * 1024 * 1024, 2 * 1024 * 1024) }
+            // configured buffers win; otherwise original's hardcoded sizes
+            let (def_rcv, def_snd) = if ctx.transport.is_mux() { (2 * 1024 * 1024, 2 * 1024 * 1024) }
                              else { (1024 * 1024, 1024 * 1024) };
+            let rcv = if cfg.so_rcvbuf > 0 { cfg.so_rcvbuf } else { def_rcv };
+            let snd = if cfg.so_sndbuf > 0 { cfg.so_sndbuf } else { def_snd };
             let ws = match ws_dial(&cfg.remote_addr, &cfg.edge_ip, "/tunnel", &cfg.token, secure,
                                    Duration::from_secs(cfg.dial_timeout.max(1) as u64),
                                    cfg.nodelay, cfg.keepalive_period, rcv, snd) {
@@ -3846,7 +4107,7 @@ fn temp_dir_unique(tag: &str) -> Result<std::path::PathBuf, String> {
 }
 
 // ---------------------------------------------------------------- main
-const VERSION: &str = "v0.10.1";
+const VERSION: &str = "v0.10.2";
 
 fn print_help(prog: &str) {
     println!("Backhaul {} (Rust reimplementation of Musixal/Backhaul, plus udpmux)
