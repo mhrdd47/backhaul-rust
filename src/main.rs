@@ -2991,22 +2991,28 @@ fn server_once_inner(ctx: &Arc<ServerCtx>, local_rx: Arc<Mutex<mpsc::Receiver<Lo
             });
         }
     } else {
-        for _ in 0..4 {
-            let ctx = ctx.clone();
-            let local_rx = local_rx.clone();
-            let tunnel_rx = tunnel_rx.clone();
-            thread::spawn(move || loop {
-                let local = {
-                    let rx = local_rx.lock().unwrap();
-                    match rx.recv_timeout(Duration::from_millis(500)) {
-                        Ok(l) => l,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if !ctx.alive.load(Ordering::Relaxed) { return; }
-                            continue;
-                        }
-                        Err(_) => return,
+        // Non-mux assignment, like the Go original: one assignment loop that
+        // spawns a thread per connection, so assignment never blocks on data
+        // transfer (assign_tunnel splices until the connection ends). The old
+        // fixed 4-worker pool capped the server at 4 simultaneous connections
+        // and stalled the 5th (e.g. iperf3 4-stream = control + 4 data).
+        let ctx = ctx.clone();
+        let tunnel_rx = tunnel_rx.clone();
+        thread::spawn(move || loop {
+            let local = {
+                let rx = local_rx.lock().unwrap();
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(l) => l,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if !ctx.alive.load(Ordering::Relaxed) { return; }
+                        continue;
                     }
-                };
+                    Err(_) => return,
+                }
+            };
+            let ctx = ctx.clone();
+            let tunnel_rx = tunnel_rx.clone();
+            thread::spawn(move || {
                 // wait for a tunnel conn, local conn expires after 3s (original)
                 let deadline = local.created() + Duration::from_millis(3000);
                 let tunnel = loop {
@@ -3027,7 +3033,7 @@ fn server_once_inner(ctx: &Arc<ServerCtx>, local_rx: Arc<Mutex<mpsc::Receiver<Lo
                     None => ctx.logger.debug("timeouted local connection, discarding".into()),
                 }
             });
-        }
+        });
     }
 
     if let Some(control) = control {
@@ -3840,7 +3846,7 @@ fn temp_dir_unique(tag: &str) -> Result<std::path::PathBuf, String> {
 }
 
 // ---------------------------------------------------------------- main
-const VERSION: &str = "v0.10.0";
+const VERSION: &str = "v0.10.1";
 
 fn print_help(prog: &str) {
     println!("Backhaul {} (Rust reimplementation of Musixal/Backhaul, plus udpmux)
