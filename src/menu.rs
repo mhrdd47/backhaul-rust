@@ -778,6 +778,7 @@ fn draft_server_config(d: &Draft) -> ServerConfig {
         transport: d.transport.clone(),
         token: d.token.clone(),
         nodelay: d.nodelay,
+        nodelay_set: true,
         keepalive_period: d.keepalive,
         channel_size: d.channel_size,
         log_level: d.log_level.clone(),

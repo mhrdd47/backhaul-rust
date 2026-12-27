@@ -146,6 +146,7 @@ pub struct ServerConfig {
     pub transport: String,
     pub token: String,
     pub nodelay: bool,
+    pub nodelay_set: bool, // config explicitly set nodelay (else default true)
     pub keepalive_period: i64,
     pub channel_size: i64,
     pub log_level: String,
@@ -178,6 +179,7 @@ pub struct ClientConfig {
     pub connection_pool: i64,
     pub retry_interval: i64,
     pub nodelay: bool,
+    pub nodelay_set: bool, // config explicitly set nodelay (else default true)
     pub keepalive_period: i64,
     pub log_level: String,
     pub pprof: bool,
@@ -205,7 +207,13 @@ pub struct Config {
 }
 
 fn apply_defaults(cfg: &mut Config) {
-    // Mirrors cmd/defaults.go of the original.
+    // Mirrors cmd/defaults.go of the original, except nodelay: the
+    // original's config default is false but Go sockets default to
+    // TCP_NODELAY=true and Musixal only ever disables it, so the
+    // effective original behaviour is NODELAY on. Match that: default
+    // true here, explicit nodelay=false in config still honoured.
+    if !cfg.server.nodelay_set { cfg.server.nodelay = true; }
+    if !cfg.client.nodelay_set { cfg.client.nodelay = true; }
     if cfg.server.token.is_empty() { cfg.server.token = "musix".into(); }
     if cfg.client.token.is_empty() { cfg.client.token = "musix".into(); }
     if cfg.server.channel_size <= 0 { cfg.server.channel_size = 2048; }
@@ -343,7 +351,7 @@ fn load_config(path: &str) -> Result<Config, String> {
             ("server", "bind_addr") => set_str!(cfg.server.bind_addr),
             ("server", "transport") => set_str!(cfg.server.transport),
             ("server", "token") => set_str!(cfg.server.token),
-            ("server", "nodelay") => set_bool!(cfg.server.nodelay),
+            ("server", "nodelay") => { set_bool!(cfg.server.nodelay); cfg.server.nodelay_set = bval.is_some(); }
             ("server", "keepalive_period") => set_int!(cfg.server.keepalive_period),
             ("server", "channel_size") => set_int!(cfg.server.channel_size),
             ("server", "log_level") => set_str!(cfg.server.log_level),
@@ -372,7 +380,7 @@ fn load_config(path: &str) -> Result<Config, String> {
             ("client", "token") => set_str!(cfg.client.token),
             ("client", "connection_pool") => set_int!(cfg.client.connection_pool),
             ("client", "retry_interval") => set_int!(cfg.client.retry_interval),
-            ("client", "nodelay") => set_bool!(cfg.client.nodelay),
+            ("client", "nodelay") => { set_bool!(cfg.client.nodelay); cfg.client.nodelay_set = bval.is_some(); }
             ("client", "keepalive_period") => set_int!(cfg.client.keepalive_period),
             ("client", "log_level") => set_str!(cfg.client.log_level),
             ("client", "pprof") => set_bool!(cfg.client.pprof),
@@ -1532,8 +1540,70 @@ impl SmuxStreamState {
         })
     }
 }
+// Bounded frame queue feeding the session writer thread.
+struct WriteQueue {
+    frames: Mutex<VecDeque<Vec<u8>>>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    stopped: AtomicBool,
+}
+impl WriteQueue {
+    fn new() -> Arc<WriteQueue> {
+        Arc::new(WriteQueue { frames: Mutex::new(VecDeque::new()),
+                              not_empty: Condvar::new(), not_full: Condvar::new(),
+                              stopped: AtomicBool::new(false) })
+    }
+    // Enqueue one frame; block while full (backpressure), bail out
+    // when the session closes so producers never hang on a dead writer.
+    fn push(&self, frame: Vec<u8>, closed: &AtomicBool) -> io::Result<()> {
+        let mut q = self.frames.lock().unwrap();
+        while q.len() >= 256 {
+            if closed.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "smux session closed"));
+            }
+            let (g, _) = self.not_full.wait_timeout(q, Duration::from_millis(100)).unwrap();
+            q = g;
+        }
+        q.push_back(frame);
+        drop(q);
+        self.not_empty.notify_one();
+        Ok(())
+    }
+    // Writer side: wait for frames, return a batch of queued frames
+    // concatenated (up to 256KB) for one socket write.
+    fn pop_batch(&self) -> Option<Vec<u8>> {
+        let mut q = self.frames.lock().unwrap();
+        while q.is_empty() {
+            if self.stopped.load(Ordering::Relaxed) { return None; }
+            q = self.not_empty.wait(q).unwrap();
+        }
+        let mut batch = q.pop_front().unwrap();
+        while batch.len() < 256 * 1024 {
+            match q.pop_front() {
+                Some(frame) => batch.extend_from_slice(&frame),
+                None => break,
+            }
+        }
+        drop(q);
+        self.not_full.notify_all();
+        Some(batch)
+    }
+    fn wake_all(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
 pub struct SmuxSession {
-    writer: Mutex<Box<dyn Duplex>>,
+    // Dedicated writer thread per session, like xtaci/smux sendLoop:
+    // stream copy threads enqueue whole frames instead of serialising
+    // on a writer mutex with the socket write inside the critical
+    // section (mutex convoy pacing on few-CPU hosts). The writer
+    // drains queued frames and writes them back-to-back in batches.
+    write_queue: Arc<WriteQueue>,
+    shutdown_conn: Mutex<Box<dyn Duplex>>,
+    peer_addr: Option<SocketAddr>,
+    local_addr: Option<SocketAddr>,
     streams: Mutex<HashMap<u32, Arc<SmuxStreamState>>>,
     next_id: AtomicU32,
     cfg: SmuxConfig,
@@ -1607,8 +1677,15 @@ impl SmuxSession {
     fn new(conn: Box<dyn Duplex>, cfg: SmuxConfig, is_client_role: bool) -> (Arc<SmuxSession>, mpsc::Receiver<SmuxStream>) {
         let (tx, rx) = mpsc::channel();
         let reader = conn.dup().expect("dup smux conn");
+        let shutdown_conn = conn.dup().expect("dup smux conn");
+        let peer_addr = conn.peer();
+        let local_addr = conn.local();
+        let write_queue = WriteQueue::new();
         let session = Arc::new(SmuxSession {
-            writer: Mutex::new(conn),
+            write_queue: write_queue.clone(),
+            shutdown_conn: Mutex::new(shutdown_conn),
+            peer_addr,
+            local_addr,
             streams: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(if is_client_role { 1 } else { 0 }),
             cfg, closed: AtomicBool::new(false), accept_tx: tx,
@@ -1618,6 +1695,18 @@ impl SmuxSession {
             recv_lock: Mutex::new(()),
             recv_cv: Condvar::new(),
         });
+        // writer thread owns the socket write side
+        {
+            let weak = Arc::downgrade(&session);
+            let mut conn = conn;
+            thread::spawn(move || loop {
+                let Some(batch) = write_queue.pop_batch() else { break };
+                if conn.write_all(&batch).is_err() || conn.flush().is_err() {
+                    if let Some(s) = weak.upgrade() { s.close(); }
+                    break;
+                }
+            });
+        }
         let s = session.clone();
         thread::spawn(move || s.read_loop(reader));
         // keepalive NOP every 20s, timeout 40s (original smux config)
@@ -1666,7 +1755,7 @@ impl SmuxSession {
     }
     fn close(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
-            if let Ok(w) = self.writer.lock() { w.shutdown_both(); }
+            if let Ok(w) = self.shutdown_conn.lock() { w.shutdown_both(); }
             let streams: Vec<_> = self.streams.lock().unwrap().values().cloned().collect();
             for st in streams {
                 st.fin.store(true, Ordering::SeqCst);
@@ -1674,30 +1763,23 @@ impl SmuxSession {
                 st.credit_cv.notify_all();
             }
             self.recv_cv.notify_all();
+            self.write_queue.wake_all();
         }
     }
     fn write_frame(&self, cmd: u8, sid: u32, payload: &[u8]) -> io::Result<()> {
-        // header+payload in a single write (original smux does one write);
-        // separate writes under TCP_NODELAY sent the 8-byte header as its
-        // own small segment. The frame buffer is a reused thread-local
-        // scratch (Option C): no allocation per frame in steady state.
-        thread_local! {
-            static FRAME_SCRATCH: std::cell::RefCell<Vec<u8>> =
-                const { std::cell::RefCell::new(Vec::new()) };
+        // header+payload as one queued frame for the session writer
+        // thread (xtaci sendLoop style); no mutex held across the
+        // socket write, frames from sibling streams batch together.
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "smux session closed"));
         }
-        FRAME_SCRATCH.with(|cell| {
-            let mut frame = cell.borrow_mut();
-            frame.clear();
-            frame.reserve(8 + payload.len());
-            frame.push(self.cfg.version);
-            frame.push(cmd);
-            frame.extend_from_slice(&(payload.len() as u16).to_le_bytes());
-            frame.extend_from_slice(&sid.to_le_bytes());
-            frame.extend_from_slice(payload);
-            let mut w = self.writer.lock().unwrap();
-            w.write_all(&frame)?;
-            w.flush()
-        })
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.push(self.cfg.version);
+        frame.push(cmd);
+        frame.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        frame.extend_from_slice(&sid.to_le_bytes());
+        frame.extend_from_slice(payload);
+        self.write_queue.push(frame, &self.closed)
     }
     fn open_stream(self: &Arc<Self>) -> io::Result<SmuxStream> {
         if self.closed.load(Ordering::Relaxed) {
@@ -1872,8 +1954,8 @@ impl Duplex for SmuxStream {
         self.state.fin.store(true, Ordering::SeqCst);
         self.state.cv.notify_all();
     }
-    fn peer(&self) -> Option<SocketAddr> { self.session.writer.lock().ok().and_then(|w| w.peer()) }
-    fn local(&self) -> Option<SocketAddr> { self.session.writer.lock().ok().and_then(|w| w.local()) }
+    fn peer(&self) -> Option<SocketAddr> { self.session.peer_addr }
+    fn local(&self) -> Option<SocketAddr> { self.session.local_addr }
 }
 
 
@@ -3085,95 +3167,104 @@ fn server_once_inner(ctx: &Arc<ServerCtx>, local_rx: Arc<Mutex<mpsc::Receiver<Lo
 
     // handle loops
     if transport.is_mux() {
-        // sessions pull local conns, mux_con streams per session.
-        // WS mux: one dispatcher loop spawns a handler (mux_con workers)
-        // per session as it arrives, like the original's handleLoop ->
-        // go handleSession, so every pool session is handled promptly
-        // instead of queueing behind 4 fixed handler threads contending
-        // on session_rx. tcpmux keeps its existing 4 handler threads.
-        let session_rx = Arc::new(Mutex::new(session_rx));
-        let handlers = if transport == Transport::TcpMux { 4 } else { 1 };
-        for _ in 0..handlers {
-            let ctx = ctx.clone();
-            let local_rx = local_rx.clone();
-            let session_rx = session_rx.clone();
-            thread::spawn(move || loop {
-                let session = {
-                    let rx = session_rx.lock().unwrap();
-                    match rx.recv_timeout(Duration::from_millis(500)) {
-                        Ok(s) => s,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if !ctx.alive.load(Ordering::Relaxed) { return; }
-                            continue;
-                        }
+        // Fair stream distribution, like the original's Go channel
+        // pull: one dispatcher owns the session list and assigns each
+        // local conn to the least-loaded session (round-robin on
+        // ties), capped at mux_con active streams per session. The
+        // old design spawned mux_con workers per session (64 for the
+        // default pool) all racing one Mutex<Receiver>; std Mutex wake
+        // order is not FIFO, so a few iperf conns could concentrate
+        // on 1-2 sessions and pace through one writer. Applies to
+        // tcpmux too (shared smux code).
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let mut sessions: Vec<(Arc<SmuxSession>, Arc<AtomicUsize>)> = Vec::new();
+            let mut cursor: usize = 0;
+            let mux_con = ctx.cfg.mux_con.max(1) as usize;
+            loop {
+                if !ctx.alive.load(Ordering::Relaxed) { return; }
+                // collect newly arrived sessions, prune closed ones
+                loop {
+                    match session_rx.try_recv() {
+                        Ok(sess) => sessions.push((sess, Arc::new(AtomicUsize::new(0)))),
+                        Err(_) => break,
+                    }
+                }
+                sessions.retain(|(sess, _)| !sess.closed.load(Ordering::Relaxed));
+                let local = {
+                    let rx = local_rx.lock().unwrap();
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(l) => l,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(_) => return,
                     }
                 };
-                // per-session worker with mux_con concurrency
-                let (sem_tx, sem_rx) = mpsc::sync_channel::<()>(ctx.cfg.mux_con.max(1) as usize);
-                let sem_rx = Arc::new(Mutex::new(sem_rx));
-                for _ in 0..ctx.cfg.mux_con.max(1) {
-                    let ctx = ctx.clone();
-                    let local_rx = local_rx.clone();
-                    let session = session.clone();
-                    let sem_tx = sem_tx.clone();
-                    let sem_rx = sem_rx.clone();
-                    thread::spawn(move || loop {
-                        if sem_tx.try_send(()).is_err() {
-                            thread::sleep(Duration::from_millis(10));
-                            if session.closed.load(Ordering::Relaxed) || !ctx.alive.load(Ordering::Relaxed) { return; }
-                            continue;
+                // wait for a session with a free slot, local conn
+                // expires after 3s like the original
+                let deadline = local.created() + Duration::from_millis(3000);
+                let chosen = loop {
+                    loop {
+                        match session_rx.try_recv() {
+                            Ok(sess) => sessions.push((sess, Arc::new(AtomicUsize::new(0)))),
+                            Err(_) => break,
                         }
-                        let local = {
-                            let rx = local_rx.lock().unwrap();
-                            match rx.recv_timeout(Duration::from_millis(500)) {
-                                Ok(l) => l,
-                                Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    let _ = sem_rx.lock().unwrap().try_recv();
-                                    if session.closed.load(Ordering::Relaxed) || !ctx.alive.load(Ordering::Relaxed) { return; }
-                                    continue;
-                                }
-                                Err(_) => return,
+                    }
+                    sessions.retain(|(sess, _)| !sess.closed.load(Ordering::Relaxed));
+                    if !sessions.is_empty() {
+                        let n = sessions.len();
+                        let mut best: Option<usize> = None;
+                        let mut best_load = usize::MAX;
+                        for i in 0..n {
+                            let idx = (cursor + i) % n;
+                            let load = sessions[idx].1.load(Ordering::Relaxed);
+                            if load < mux_con && load < best_load {
+                                best = Some(idx);
+                                best_load = load;
+                                if load == 0 { break; }
                             }
-                        };
-                        if local.created().elapsed() > Duration::from_millis(3000) {
-                            let _ = sem_rx.lock().unwrap().try_recv();
-                            continue;
                         }
-                        match local {
-                            LocalConn::Tcp { stream, remote_addr, local_port, .. } => {
-                                match session.open_stream() {
-                                    Ok(mut mux_stream) => {
-                                        if send_binary_string(&mut mux_stream, &remote_addr).is_err() {
-                                            let _ = sem_rx.lock().unwrap().try_recv();
-                                            continue;
+                        if let Some(idx) = best {
+                            cursor = (idx + 1) % n;
+                            break Some(sessions[idx].clone());
+                        }
+                    }
+                    if Instant::now() >= deadline { break None; }
+                    if !ctx.alive.load(Ordering::Relaxed) { return; }
+                    thread::sleep(Duration::from_millis(10));
+                };
+                let Some((session, active)) = chosen else {
+                    ctx.logger.debug("timeouted local connection, discarding".into());
+                    continue;
+                };
+                active.fetch_add(1, Ordering::Relaxed);
+                let ctx = ctx.clone();
+                thread::spawn(move || {
+                    if let LocalConn::Tcp { stream, remote_addr, local_port, .. } = local {
+                        match session.open_stream() {
+                            Ok(mut mux_stream) => {
+                                if send_binary_string(&mut mux_stream, &remote_addr).is_ok() {
+                                    let proxy = if ctx.cfg.proxy_protocol {
+                                        match (stream.peer_addr().ok(), mux_stream.peer()) {
+                                            (Some(src), Some(dst)) => proxy_protocol_v2(src, dst),
+                                            _ => None,
                                         }
-                                        let proxy = if ctx.cfg.proxy_protocol {
-                                            match (stream.peer_addr().ok(), mux_stream.peer()) {
-                                                (Some(src), Some(dst)) => proxy_protocol_v2(src, dst),
-                                                _ => None,
-                                            }
-                                        } else { None };
-                                        splice(Box::new(stream), Box::new(mux_stream), &ctx.usage, local_port, proxy);
-                                    }
-                                    Err(e) => {
-                                        logf!(ctx.logger, debug, "failed to open mux stream: {}", e);
-                                        ctx.request_new_conn();
-                                        thread::sleep(Duration::from_millis(100));
-                                    }
+                                    } else { None };
+                                    splice(Box::new(stream), Box::new(mux_stream), &ctx.usage, local_port, proxy);
                                 }
                             }
-                            _ => {}
+                            Err(e) => {
+                                logf!(ctx.logger, debug, "failed to open mux stream: {}", e);
+                                ctx.request_new_conn();
+                            }
                         }
-                        let _ = sem_rx.lock().unwrap().try_recv();
-                        if session.closed.load(Ordering::Relaxed) {
-                            ctx.request_new_conn();
-                            return;
-                        }
-                    });
-                }
-            });
-        }
+                    }
+                    active.fetch_sub(1, Ordering::Relaxed);
+                    if session.closed.load(Ordering::Relaxed) {
+                        ctx.request_new_conn();
+                    }
+                });
+            }
+        });
     } else if transport == Transport::UdpMux {
         let udpmux_rx = Arc::new(Mutex::new(udpmux_rx));
         for _ in 0..4 {
@@ -4003,6 +4094,7 @@ fn client_cfg_from_link(d: &LinkData) -> ClientConfig {
         connection_pool: d.connection_pool,
         retry_interval: 3,
         nodelay: d.nodelay,
+        nodelay_set: true,
         keepalive_period: d.keepalive_period,
         log_level: "info".into(),
         mux_version: d.mux_version,
@@ -4107,7 +4199,7 @@ fn temp_dir_unique(tag: &str) -> Result<std::path::PathBuf, String> {
 }
 
 // ---------------------------------------------------------------- main
-const VERSION: &str = "v0.10.2";
+const VERSION: &str = "v0.10.3";
 
 fn print_help(prog: &str) {
     println!("Backhaul {} (Rust reimplementation of Musixal/Backhaul, plus udpmux)

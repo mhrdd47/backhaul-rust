@@ -619,7 +619,9 @@ ports = [
 Supported options: `bind_addr`/`remote_addr`, `transport`, `token`
 (default `musix`), `accept_udp`, `connection_pool`, `aggressive_pool`
 (same dynamic pool algorithm), `retry_interval`, `dial_timeout`,
-`keepalive_period`, `heartbeat`, `nodelay`, `channel_size`,
+`keepalive_period`, `heartbeat`, `nodelay` (default `true`, matching
+the original's effective Go socket default; explicit `false` is
+honoured), `channel_size`,
 `mux_con`, `mux_version`, `mux_framesize`, `mux_recievebuffer`
 (original spelling; `mux_receivebuffer` also accepted),
 `mux_streambuffer`, `sniffer`, `web_port`, `sniffer_log`, `log_level`,
