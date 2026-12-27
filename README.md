@@ -665,6 +665,41 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 ```
 
+## Benchmarks
+
+Measured 2026-12-26 between two clean 1 CPU / ~1 GB servers
+(RTT 13.3 ms), native one-line install of v0.10.3 on both sides,
+default parameters with the optimizer on, iperf3 with 8 streams for
+15 s per direction. Forward is Iran → Kharej, reverse is
+Kharej → Iran, receiver Mbit/s. Direct (no tunnel) baseline:
+1062.0 / 1062.5.
+
+| Transport | Forward | Reverse |
+|---|---:|---:|
+| tcp | 1053.7 | 1062.8 |
+| tcpmux | 1060.1 | 1060.7 |
+| ws | 1061.8 | 1058.5 |
+| wss | 1059.1 | 1031.5 |
+| wsmux | 1053.7 | 1002.5 |
+| wssmux | 1054.9 | 1058.5 |
+| udp | 353.7 | 477.8 |
+| udpmux | 397.6 | 188.7 |
+
+`udp` was measured with classic iperf at a 500 Mbit/s target and had
+27.7% / 8.9% packet loss; `udpmux` remains much slower than the TCP
+family (fixed window, no congestion control — see limitations).
+
+The six example configs above, same conditions:
+
+| Example | Forward | Reverse |
+|---|---:|---:|
+| 1: tcpmux 9000 | 1059.9 | 1057.9 |
+| 2: tcpmux 9333 | 1052.9 | 1062.4 |
+| 3: tcp 8443 | 1059.6 | 1062.5 |
+| 4: tcpmux 9443 | 1016.0 | 1051.2 |
+| 5: wsmux 9643 | 1047.9 | 1058.0 |
+| 6: wssmux 9743 | 1056.8 | 1060.1 |
+
 ## Known differences / limitations
 
 - `pprof` is accepted in config but not implemented (a warning is
