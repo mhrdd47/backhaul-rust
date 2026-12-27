@@ -21,7 +21,9 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -206,6 +208,85 @@ pub struct Config {
     pub client: ClientConfig,
 }
 
+// ---------------------------------------------------------------- token validation
+// Fail closed on weak tokens (security batch v0.10.4): an empty token
+// used to fall back to the publicly known "musix" default inherited
+// from the original, so a forgotten token meant anyone could connect.
+// The wire protocol is unchanged; a strong shared token still works
+// with the original. Error messages never echo the token value.
+pub(crate) const MIN_TOKEN_LEN: usize = 16;
+pub(crate) fn validate_token(token: &str, context: &str) -> Result<(), String> {
+    if token.is_empty() {
+        return Err(format!(
+            "{} token is missing or empty: set a strong token of at least {} characters \
+             (generate one with -gen-token) on both sides; the tunnel will not start",
+            context, MIN_TOKEN_LEN));
+    }
+    if token.eq_ignore_ascii_case("musix") {
+        return Err(format!(
+            "{} token is the publicly known default \"musix\": replace it with a strong \
+             token of at least {} characters (generate one with -gen-token) on both sides; \
+             the tunnel will not start",
+            context, MIN_TOKEN_LEN));
+    }
+    if token.eq_ignore_ascii_case("paste-generated-token-here") {
+        return Err(format!(
+            "{} token is still the sample placeholder: replace it with a strong token of \
+             at least {} characters (generate one with -gen-token) on both sides; \
+             the tunnel will not start",
+            context, MIN_TOKEN_LEN));
+    }
+    let len = token.chars().count();
+    if len < MIN_TOKEN_LEN {
+        return Err(format!(
+            "{} token is too short ({} characters, minimum {}): use a strong token \
+             (generate one with -gen-token) on both sides; the tunnel will not start",
+            context, len, MIN_TOKEN_LEN));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- private files
+// Configs, .meta files (config link = token), backups, TLS keys and
+// logs must not be readable by other local users: sensitive files are
+// 0600, managed directories 0700, regardless of umask. Existing files
+// are chmodded too (migration), before any new content is written.
+pub(crate) fn restrict_file_permissions(path: &Path) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+#[allow(dead_code)] // for menu.rs managed-directory migration
+pub(crate) fn restrict_dir_permissions(path: &Path) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+// Create a managed directory (and parents) if needed, then force it
+// to 0700. Only call this on directories we own/manage (e.g.
+// /etc/backhaul) - never on a user-chosen parent such as $HOME.
+#[allow(dead_code)] // for menu.rs managed-directory creation
+pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(path)?;
+    // create() is a no-op for an existing dir, which may still be
+    // 0755 from before; chmod it (migration).
+    restrict_dir_permissions(path)
+}
+// Write a sensitive file with 0600 permissions. A pre-existing file
+// (e.g. an old 0644 config being overwritten) is chmodded BEFORE it
+// is truncated/written, so the new secret never sits in a
+// world-readable file. The parent directory is left untouched;
+// call ensure_private_dir first for managed directories.
+pub(crate) fn write_sensitive_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.set_len(0)?;
+    f.write_all(contents)?;
+    f.flush()
+}
+
 fn apply_defaults(cfg: &mut Config) {
     // Mirrors cmd/defaults.go of the original, except nodelay: the
     // original's config default is false but Go sockets default to
@@ -214,8 +295,9 @@ fn apply_defaults(cfg: &mut Config) {
     // true here, explicit nodelay=false in config still honoured.
     if !cfg.server.nodelay_set { cfg.server.nodelay = true; }
     if !cfg.client.nodelay_set { cfg.client.nodelay = true; }
-    if cfg.server.token.is_empty() { cfg.server.token = "musix".into(); }
-    if cfg.client.token.is_empty() { cfg.client.token = "musix".into(); }
+    // No token default: an empty/weak token is rejected by
+    // validate_token before the tunnel starts (it used to silently
+    // become the publicly known "musix").
     if cfg.server.channel_size <= 0 { cfg.server.channel_size = 2048; }
     if Level::parse(&cfg.client.log_level).is_none() { cfg.client.log_level = "info".into(); }
     if Level::parse(&cfg.server.log_level).is_none() { cfg.server.log_level = "info".into(); }
@@ -350,7 +432,14 @@ fn load_config(path: &str) -> Result<Config, String> {
         match (section.as_str(), key.as_str()) {
             ("server", "bind_addr") => set_str!(cfg.server.bind_addr),
             ("server", "transport") => set_str!(cfg.server.transport),
-            ("server", "token") => set_str!(cfg.server.token),
+            ("server", "token") => match &sval {
+                Some(v) => cfg.server.token = v.clone(),
+                // Unquoted/invalid token must error, never be silently
+                // ignored (it used to fall back to the "musix" default).
+                // The value itself is not echoed: it may be the secret.
+                None => return Err("invalid server.token: the token must be a quoted \
+                                    string, e.g. token = \"<generated-token>\"".into()),
+            },
             ("server", "nodelay") => { set_bool!(cfg.server.nodelay); cfg.server.nodelay_set = bval.is_some(); }
             ("server", "keepalive_period") => set_int!(cfg.server.keepalive_period),
             ("server", "channel_size") => set_int!(cfg.server.channel_size),
@@ -377,7 +466,11 @@ fn load_config(path: &str) -> Result<Config, String> {
             ("server", "proxy_protocol") => set_bool!(cfg.server.proxy_protocol),
             ("client", "remote_addr") => set_str!(cfg.client.remote_addr),
             ("client", "transport") => set_str!(cfg.client.transport),
-            ("client", "token") => set_str!(cfg.client.token),
+            ("client", "token") => match &sval {
+                Some(v) => cfg.client.token = v.clone(),
+                None => return Err("invalid client.token: the token must be a quoted \
+                                    string, e.g. token = \"<generated-token>\"".into()),
+            },
             ("client", "connection_pool") => set_int!(cfg.client.connection_pool),
             ("client", "retry_interval") => set_int!(cfg.client.retry_interval),
             ("client", "nodelay") => { set_bool!(cfg.client.nodelay); cfg.client.nodelay_set = bval.is_some(); }
@@ -413,6 +506,12 @@ fn load_config(path: &str) -> Result<Config, String> {
     }
     cfg.server.transport = cfg.server.transport.to_ascii_lowercase();
     cfg.client.transport = cfg.client.transport.to_ascii_lowercase();
+    // Token strength is deliberately NOT checked here: load_config is
+    // also how the menu opens an existing tunnel to edit it, and a
+    // weak-token config must stay editable so the user can fix it.
+    // validate_token is enforced on every start/export/link path
+    // (main -c flow, run_server, run_client, export_link, parse_link),
+    // so such a tunnel still cannot run.
     Ok(cfg)
 }
 
@@ -572,7 +671,7 @@ impl Usage {
                                  p, u, if i + 1 < rows.len() { "," } else { "" }));
         }
         s.push_str("]\n");
-        if let Err(e) = fs::write(&self.sniffer_log, s) {
+        if let Err(e) = write_sensitive_file(Path::new(&self.sniffer_log), s.as_bytes()) {
             logf!(self.logger, error, "error writing usage data to file: {}", e);
         }
     }
@@ -2676,6 +2775,10 @@ fn udp_over_tcp_client(tunnel: Box<dyn Duplex>, target: &str, usage: &Usage, por
 // ---------------------------------------------------------------- server
 fn run_server(cfg: ServerConfig) {
     let logger = Logger::new(Level::parse(&cfg.log_level).unwrap_or(Level::Info));
+    if let Err(e) = validate_token(&cfg.token, "server") {
+        logf!(logger, error, "{}", e);
+        return;
+    }
     if !cfg.skip_optz { apply_tcp_tuning(&logger); }
     let transport = match Transport::parse(&cfg.transport) {
         Some(t) => t,
@@ -2890,11 +2993,13 @@ fn server_once_inner(ctx: &Arc<ServerCtx>, local_rx: Arc<Mutex<mpsc::Receiver<Lo
                                 ctx.logger.info("control channel successfully established.".into());
                                 control = Some(Arc::new(Control::Raw(Box::new(stream))));
                             }
-                            Ok((msg, sig)) => {
+                            Ok((_msg, sig)) => {
                                 if sig != SG_CHAN {
                                     ctx.logger.error("invalid signal received for channel, Discarding connection".into());
                                 } else {
-                                    logf!(ctx.logger, warn, "invalid security token received: {}", msg);
+                                    // Never log the received token value
+                                    // (secret + log injection).
+                                    logf!(ctx.logger, warn, "invalid token received from {}", peer);
                                 }
                                 let _ = stream.shutdown(Shutdown::Both);
                             }
@@ -3053,8 +3158,9 @@ fn server_once_inner(ctx: &Arc<ServerCtx>, local_rx: Arc<Mutex<mpsc::Receiver<Lo
                                 ctx.logger.info("control channel successfully established.".into());
                                 control = Some(Arc::new(Control::Raw(Box::new(stream))));
                             }
-                            Ok((msg, _)) => {
-                                logf!(ctx.logger, warn, "invalid security token received: {}", msg);
+                            Ok((_msg, _)) => {
+                                // Never log the received token value.
+                                logf!(ctx.logger, warn, "invalid token received from {}", peer);
                                 let _ = stream.shutdown(Shutdown::Both);
                             }
                             Err(_) => { let _ = stream.shutdown(Shutdown::Both); }
@@ -3431,6 +3537,10 @@ struct ClientCtx {
 
 fn run_client(cfg: ClientConfig) {
     let logger = Logger::new(Level::parse(&cfg.log_level).unwrap_or(Level::Info));
+    if let Err(e) = validate_token(&cfg.token, "client") {
+        logf!(logger, error, "{}", e);
+        return;
+    }
     if !cfg.skip_optz { apply_tcp_tuning(&logger); }
     let transport = match Transport::parse(&cfg.transport) {
         Some(t) => t,
@@ -3689,8 +3799,9 @@ fn client_once(ctx: &Arc<ClientCtx>) {
                 ctx.logger.info("control channel established successfully".into());
                 Arc::new(Control::Raw(Box::new(stream)))
             }
-            Ok((msg, _)) => {
-                logf!(ctx.logger, error, "invalid token received. Expected: {}, Received: {}. Retrying...", cfg.token, msg);
+            Ok((_msg, _)) => {
+                // Never log the expected or received token value.
+                logf!(ctx.logger, error, "invalid token received from server (check that both sides use the same strong token). Retrying...");
                 thread::sleep(Duration::from_secs(cfg.retry_interval.max(1) as u64));
                 return;
             }
@@ -3921,8 +4032,8 @@ fn client_udpmux(ctx: &Arc<ClientCtx>) {
 
 // ---------------------------------------------------------------- token + config link (Rust-version additions)
 fn gen_token(len: usize) -> Result<String, String> {
-    if !(16..=256).contains(&len) {
-        return Err("token length must be between 16 and 256".into());
+    if !(MIN_TOKEN_LEN..=256).contains(&len) {
+        return Err(format!("token length must be between {} and 256", MIN_TOKEN_LEN));
     }
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut f = fs::File::open("/dev/urandom")
@@ -4010,6 +4121,7 @@ struct LinkData {
 }
 
 fn export_link(cfg: &ServerConfig, public_addr: &str) -> Result<String, String> {
+    validate_token(&cfg.token, "server")?;
     let (host, port) = split_host_port(public_addr)?;
     if Transport::parse(&cfg.transport).is_none() {
         return Err(format!("invalid server transport {:?}", cfg.transport));
@@ -4081,7 +4193,7 @@ fn parse_link(link: &str) -> Result<LinkData, String> {
     if Transport::parse(&d.transport).is_none() {
         return Err(format!("invalid link: unknown transport {:?}", d.transport));
     }
-    if d.token.is_empty() { return Err("invalid link: missing token".into()); }
+    validate_token(&d.token, "link").map_err(|e| format!("invalid link: {}", e))?;
     if d.connection_pool < 1 { d.connection_pool = 8; }
     Ok(d)
 }
@@ -4194,12 +4306,16 @@ fn consolidate_ranges(mut ports: Vec<u16>) -> Vec<(u16, u16)> {
 fn temp_dir_unique(tag: &str) -> Result<std::path::PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("backhaul-{}-{}-{}", tag, std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()));
-    fs::create_dir_all(&dir).map_err(|e| format!("create temp dir: {}", e))?;
+    // Exclusive create with 0700: never reuse a pre-existing
+    // (possibly attacker-planted, world-readable) directory.
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&dir).map_err(|e| format!("create temp dir: {}", e))?;
     Ok(dir)
 }
 
 // ---------------------------------------------------------------- main
-const VERSION: &str = "v0.10.3";
+const VERSION: &str = "v0.10.4";
 
 fn print_help(prog: &str) {
     println!("Backhaul {} (Rust reimplementation of Musixal/Backhaul, plus udpmux)
@@ -4352,7 +4468,9 @@ fn main() {
             std::process::exit(1);
         }
         let text = client_config_toml(&data, None, None);
-        match fs::write(&output_path, text) {
+        // The imported config contains the token: 0600, and chmod a
+        // pre-existing file before writing (see write_sensitive_file).
+        match write_sensitive_file(Path::new(&output_path), text.as_bytes()) {
             Ok(()) => {
                 println!("Wrote client config to {} (server {}, transport {})",
                          output_path, data.addr, data.transport);
@@ -4387,6 +4505,11 @@ fn main() {
         }
     };
     apply_defaults(&mut cfg);
+    // The config contains the token: tighten a pre-existing
+    // world-readable config to 0600 (best effort; e.g. a read-only
+    // filesystem or a config owned by another user must not stop
+    // the tunnel by itself).
+    let _ = restrict_file_permissions(Path::new(&config_path));
 
     // ---- export-link
     if export_link_flag {
@@ -4426,6 +4549,20 @@ fn main() {
             }
             Err(e) => { eprintln!("error: {}", e); std::process::exit(1); }
         }
+    }
+
+    // Fail closed on a weak token for the side that will run
+    // (run_server/run_client check again as defense in depth).
+    let token_check = if !cfg.server.bind_addr.is_empty() {
+        validate_token(&cfg.server.token, "server")
+    } else if !cfg.client.remote_addr.is_empty() {
+        validate_token(&cfg.client.token, "client")
+    } else {
+        Ok(())
+    };
+    if let Err(e) = token_check {
+        eprintln!("error: {}", e);
+        std::process::exit(1);
     }
 
     // ---- normal run with hot reload

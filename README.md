@@ -522,8 +522,12 @@ See `config-server-udpmux.toml` / `config-client-udpmux.toml`.
 Prints a strong random token (from `/dev/urandom`, alphanumeric).
 Copy/paste it into **both** the server and client config `token = "..."`.
 The program never changes your config token by itself, so restarts keep
-working. (If `token` is left empty it falls back to the original's weak
-default — always set your own.)
+working. The token must be at least 16 characters: an empty token, the
+original's weak `musix` default, a placeholder, or a shorter token is
+rejected and the tunnel will not start (since v0.10.4). Config, meta,
+backup, key and log files are kept private (0600, directories 0700), the
+token is never written to logs, and install/self-update abort if the
+release checksum cannot be verified.
 
 ## Config link (Rust-version addition)
 

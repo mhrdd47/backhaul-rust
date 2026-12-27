@@ -54,8 +54,129 @@ fn unit_dir() -> PathBuf {
 fn ensure_dirs() -> Result<(), String> {
     for d in [managed_dir(), tunnels_dir(), logs_dir(), certs_dir()] {
         fs::create_dir_all(&d).map_err(|e| format!("creating {}: {}", d.display(), e))?;
+        // Managed dirs hold tokens/keys: owner-only (0700), also
+        // fixing dirs created by older versions with a looser umask.
+        set_mode(&d, 0o700);
     }
     Ok(())
+}
+
+// ------------------------------------------------------------ security helpers
+// Local helpers (v0.10.4 security batch): token strength and file
+// permissions. Kept in menu.rs so the menu does not depend on
+// main.rs internals; main.rs enforces the same token minimum when
+// a config/link is loaded.
+const MIN_TOKEN_LEN: usize = 16;
+/// Why a token is unacceptable, or None when it is strong enough.
+/// Rejects empty, the publicly known default "musix", sample
+/// placeholders, anything shorter than MIN_TOKEN_LEN, and tokens
+/// with whitespace/quotes (which would break the TOML config).
+fn token_weak_reason(token: &str) -> Option<String> {
+    let lower = token.to_ascii_lowercase();
+    if token.is_empty() || lower == "musix" {
+        return Some("the token is empty or the publicly known default \"musix\"".into());
+    }
+    if ["paste-generated-token-here", "your-token-here", "change-me",
+        "changeme", "example-token", "placeholder"]
+        .contains(&lower.as_str())
+    {
+        return Some("the token is still the sample placeholder".into());
+    }
+    if token.chars().count() < MIN_TOKEN_LEN {
+        return Some(format!("the token is shorter than {} characters", MIN_TOKEN_LEN));
+    }
+    if token.contains(char::is_whitespace) || token.contains('"') {
+        return Some("the token contains spaces or a quote".into());
+    }
+    None
+}
+fn token_ok(token: &str) -> bool { token_weak_reason(token).is_none() }
+
+/// Best-effort chmod (Unix). Never chmods "/" or $HOME itself, in
+/// case BACKHAUL_HOME was pointed somewhere unexpected.
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path == Path::new("/") { return; }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() && path == Path::new(&home) { return; }
+        }
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+/// Write a file that contains (or will contain) a secret: created
+/// 0600, and an existing file is chmodded 0600 too (OpenOptions
+/// mode only applies to newly created files).
+fn write_private(path: &Path, contents: &str) -> io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    set_mode(path, 0o600);
+    f.write_all(contents.as_bytes())
+}
+/// Write a non-secret file systemd must read (unit/timer): 0644.
+fn write_public(path: &Path, contents: &str) -> io::Result<()> {
+    fs::write(path, contents)?;
+    set_mode(path, 0o644);
+    Ok(())
+}
+/// Migration: tighten permissions on files/dirs created by older
+/// versions (config/meta/log/pid/key/sample/role -> 0600, managed
+/// dirs -> 0700). Unit files are not touched (0644). Called on
+/// menu start and whenever tunnels are listed.
+fn harden_existing_permissions() {
+    for d in [managed_dir(), tunnels_dir(), logs_dir(), certs_dir()] {
+        if d.is_dir() { set_mode(&d, 0o700); }
+    }
+    // role.txt + sample configs in the managed dir root
+    if let Ok(entries) = fs::read_dir(managed_dir()) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if p.is_file() && (name == "role.txt" || name.ends_with(".toml")) {
+                set_mode(&p, 0o600);
+            }
+        }
+    }
+    // tunnels/<name>.toml + .meta (both carry the token/link)
+    if let Ok(entries) = fs::read_dir(tunnels_dir()) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() { set_mode(&p, 0o600); }
+        }
+    }
+    // certs: private keys 0600 (certificates themselves are public)
+    if let Ok(entries) = fs::read_dir(certs_dir()) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() && p.extension().map(|x| x == "key").unwrap_or(false) {
+                set_mode(&p, 0o600);
+            }
+        }
+    }
+    // logs + pid files
+    if let Ok(entries) = fs::read_dir(logs_dir()) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() { set_mode(&p, 0o600); }
+        }
+    }
+}
+/// Weak-token warning for an existing tunnel, read from its config.
+/// None when the token is fine or the config cannot be read (the
+/// start path reports unreadable configs separately).
+fn tunnel_weak_token_reason(t: &Tunnel) -> Option<String> {
+    let cfg = load_config(&t.config_path().display().to_string()).ok()?;
+    let token = if t.role == "server" { &cfg.server.token } else { &cfg.client.token };
+    token_weak_reason(token)
 }
 // ------------------------------------------------------------ role (Iran/Kharej)
 /// Saved role from previous run: "iran" (server) or "kharej" (client).
@@ -69,7 +190,7 @@ fn saved_role() -> Option<String> {
 }
 fn save_role(role: &str) {
     let _ = ensure_dirs();
-    let _ = fs::write(managed_dir().join("role.txt"), format!("{}\n", role));
+    let _ = write_private(&managed_dir().join("role.txt"), &format!("{}\n", role));
 }
 fn role_label(role: &str) -> &'static str {
     if role == "iran" { "Iran" } else { "Kharej" }
@@ -135,7 +256,10 @@ fn ensure_role_sample_files(role: &str) {
     for (name, text) in samples {
         let path = managed_dir().join(name);
         if !path.exists() {
-            let _ = fs::write(&path, text);
+            let _ = write_private(&path, text);
+        } else {
+            // May already contain a real token the user pasted in.
+            set_mode(&path, 0o600);
         }
     }
 }
@@ -302,10 +426,11 @@ impl Tunnel {
         for (k, v) in fields {
             text.push_str(&format!("{}={}\n", k, b64url_encode(v.as_bytes())));
         }
-        fs::write(self.meta_path(), text).map_err(|e| format!("save meta: {}", e))
+        write_private(&self.meta_path(), &text).map_err(|e| format!("save meta: {}", e))
     }
 }
 fn load_tunnels() -> Vec<Tunnel> {
+    harden_existing_permissions();
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(tunnels_dir()) else { return out };
     for e in entries.flatten() {
@@ -538,7 +663,7 @@ fn write_unit(t: &Tunnel) -> Result<PathBuf, String> {
         t.name, t.role, t.transport,
         exe_path().display(), t.config_path().display(), wanted);
     let path = dir.join(t.unit_name());
-    fs::write(&path, text).map_err(|e| format!("writing unit: {}", e))?;
+    write_public(&path, &text).map_err(|e| format!("writing unit: {}", e))?;
     Ok(path)
 }
 fn pid_alive(pid: i32) -> bool {
@@ -561,6 +686,25 @@ fn tunnel_active(t: &Tunnel) -> bool {
 /// Returns mode actually used ("systemd" / "fallback").
 fn start_tunnel(ui: &Ui, t: &Tunnel) -> Result<String, String> {
     ensure_dirs()?;
+    harden_existing_permissions();
+    // Fail closed: never start a tunnel whose saved token is weak
+    // (empty/"musix"/placeholder/shorter than 16). Edit the tunnel
+    // and set a strong token (same on both sides) first.
+    match load_config(&t.config_path().display().to_string()) {
+        Ok(cfg) => {
+            let token = if t.role == "server" { &cfg.server.token } else { &cfg.client.token };
+            if let Some(reason) = token_weak_reason(token) {
+                return Err(format!(
+                    "Refusing to start tunnel '{}': {}. Edit the tunnel and set a token of at least {} characters (the same token on both sides), then start it again",
+                    t.name, reason, MIN_TOKEN_LEN));
+            }
+        }
+        Err(e) => {
+            return Err(format!(
+                "Refusing to start tunnel '{}': its config could not be loaded ({})",
+                t.name, e));
+        }
+    }
     let unit_path = write_unit(t)?;
     if systemd_available() {
         let mut reload = systemctl_args();
@@ -588,8 +732,16 @@ fn start_tunnel(ui: &Ui, t: &Tunnel) -> Result<String, String> {
             return Ok("fallback".into());
         }
     }
-    let log = fs::OpenOptions::new().create(true).append(true).open(t.log_path())
+    let mut log_opts = fs::OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_opts.mode(0o600);
+    }
+    let log = log_opts.open(t.log_path())
         .map_err(|e| format!("opening log: {}", e))?;
+    set_mode(&t.log_path(), 0o600); // fix a pre-existing log too
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
     let child = std::process::Command::new(exe_path())
         .arg("-c").arg(t.config_path())
@@ -599,7 +751,7 @@ fn start_tunnel(ui: &Ui, t: &Tunnel) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("running tunnel: {}", e))?;
     let pid = child.id();
-    let _ = fs::write(t.pid_path(), pid.to_string());
+    let _ = write_private(&t.pid_path(), &pid.to_string());
     ui.ok(&format!("Tunnel started in the background (pid {}, log: {})", pid, t.log_path().display()));
     Ok("fallback".into())
 }
@@ -624,6 +776,14 @@ fn stop_tunnel(ui: &Ui, t: &Tunnel, disable: bool) {
     ui.ok(&format!("Tunnel '{}' stopped", t.name));
 }
 fn restart_tunnel(ui: &Ui, t: &mut Tunnel) {
+    // Same fail-closed token gate as start, checked before stopping
+    // anything so a running tunnel is not killed by a refused restart.
+    if let Some(reason) = tunnel_weak_token_reason(t) {
+        ui.err(&format!(
+            "Refusing to restart tunnel '{}': {}. Edit the tunnel and set a token of at least {} characters (the same token on both sides) first",
+            t.name, reason, MIN_TOKEN_LEN));
+        return;
+    }
     if systemd_available() && t.mode == "systemd" {
         let _ = write_unit(t);
         let mut reload = systemctl_args();
@@ -861,16 +1021,27 @@ fn ask_port(ui: &Ui, question: &str, explanation: &str, default: u16,
     }
 }
 fn ask_token(ui: &Ui, current: Option<&str>) -> Option<String> {
+    // A weak existing token (empty/"musix"/placeholder/<16) cannot
+    // be kept: saving/starting with it is refused, so force setting
+    // a new strong token here instead of failing later.
+    let keepable = current.map(|c| token_ok(c)).unwrap_or(false);
+    if let Some(cur) = current {
+        if let Some(reason) = token_weak_reason(cur) {
+            ui.err(&format!(
+                "Warning: the current token is too weak ({}). It cannot be kept; set a new token of at least {} characters (and use the same token on the other side)",
+                reason, MIN_TOKEN_LEN));
+        }
+    }
     let mut options: Vec<(&str, &str)> = vec![
         ("Generate a random token", "recommended, more secure"),
         ("I'll enter a token myself", "must match the other side's token exactly"),
     ];
-    if current.is_some() {
+    if keepable {
         options.insert(0, ("Keep the current token", "it won't change"));
     }
     let idx = ui.choose("How should the token (tunnel password) be set?", &options, true)?;
-    let base = if current.is_some() { 1 } else { 0 };
-    if current.is_some() && idx == 0 {
+    let base = if keepable { 1 } else { 0 };
+    if keepable && idx == 0 {
         return current.map(|s| s.to_string());
     }
     if idx == base {
@@ -884,9 +1055,11 @@ fn ask_token(ui: &Ui, current: Option<&str>) -> Option<String> {
         }
     }
     loop {
-        let t = ui.ask("Enter the token", "at least 8 characters, no spaces", None)?;
-        if t.len() < 8 || t.contains(char::is_whitespace) || t.contains('"') {
-            ui.err("Token is too weak or invalid: at least 8 characters, no spaces or \"");
+        let t = ui.ask("Enter the token",
+                       &format!("at least {} characters, no spaces", MIN_TOKEN_LEN), None)?;
+        if let Some(reason) = token_weak_reason(&t) {
+            ui.err(&format!("Token rejected: {}. Use at least {} characters, no spaces or \"",
+                            reason, MIN_TOKEN_LEN));
             continue;
         }
         return Some(t);
@@ -987,16 +1160,30 @@ fn ask_advanced(ui: &Ui, d: &mut Draft, from_link: bool) -> Option<()> {
         if let Some(t) = ask_transport(ui, Some(&d.transport.clone())) {
             d.transport = t;
         }
-        ui.note("token: Enter keeps the link token; only change it if the server token changed too");
+        if let Some(reason) = token_weak_reason(&d.token) {
+            ui.err(&format!(
+                "Warning: the link token is too weak ({}); it cannot be kept. Enter a token of at least {} characters (the server must use the same token)",
+                reason, MIN_TOKEN_LEN));
+        } else {
+            ui.note("token: Enter keeps the link token; only change it if the server token changed too");
+        }
         loop {
             let v = ui.ask("token", "tunnel password, must match the server exactly",
                            Some(&masked_token(&d.token)))?;
-            if v == masked_token(&d.token) { break; }
-            if v.len() >= 8 && !v.contains(char::is_whitespace) && !v.contains('"') {
+            if v == masked_token(&d.token) {
+                if token_ok(&d.token) { break; }
+                ui.err(&format!(
+                    "The link token is too weak and cannot be kept; enter a token of at least {} characters",
+                    MIN_TOKEN_LEN));
+                continue;
+            }
+            if token_ok(&v) {
                 d.token = v;
                 break;
             }
-            ui.err("Token is too weak or invalid: at least 8 characters, no spaces or \"");
+            ui.err(&format!(
+                "Token rejected: {}. Use at least {} characters, no spaces or \"",
+                token_weak_reason(&v).unwrap_or_default(), MIN_TOKEN_LEN));
         }
     }
     if d.role == "server" {
@@ -1134,6 +1321,9 @@ fn setup_tls_cert(ui: &Ui, d: &mut Draft) -> Option<()> {
     if !d.tls_cert.is_empty() && !d.tls_key.is_empty()
         && Path::new(&d.tls_cert).exists() && Path::new(&d.tls_key).exists() {
         ui.note(&format!("tls_cert / tls_key: keeping existing certificate {}", d.tls_cert));
+        if Path::new(&d.tls_key).starts_with(managed_dir()) {
+            set_mode(Path::new(&d.tls_key), 0o600);
+        }
         return Some(());
     }
     ui.title("TLS certificate");
@@ -1172,6 +1362,8 @@ fn setup_tls_cert(ui: &Ui, d: &mut Draft) -> Option<()> {
     ];
     let (ok, out) = run_quiet(&cmd);
     if ok && cert.exists() && key.exists() {
+        set_mode(&key, 0o600);
+        set_mode(&cert, 0o644);
         d.tls_cert = cert.display().to_string();
         d.tls_key = key.display().to_string();
         ui.ok(&format!("Self-signed certificate created: {}", cert.display()));
@@ -1193,13 +1385,19 @@ fn finalize_tunnel(ui: &Ui, d_in: &Draft, start_now: bool, open_fw: bool) -> Opt
         }
     }
     let d = &owned;
+    if let Some(reason) = token_weak_reason(&d.token) {
+        ui.err(&format!(
+            "Refusing to save the tunnel: {}. Set a token of at least {} characters (the same token on both sides)",
+            reason, MIN_TOKEN_LEN));
+        return None;
+    }
     if let Err(e) = ensure_dirs() { ui.err(&e); return None; }
     let mut t = Tunnel {
         name: d.name.clone(), role: d.role.clone(), transport: d.transport.clone(),
         port: d.port, host: d.host.clone(), link: String::new(),
         mode: "fallback".into(), fw_cleanup: String::new(), scheduled: String::new(),
     };
-    if let Err(e) = fs::write(t.config_path(), draft_config_toml(d)) {
+    if let Err(e) = write_private(&t.config_path(), &draft_config_toml(d)) {
         ui.err(&format!("Writing the config failed: {}", e));
         return None;
     }
@@ -1249,6 +1447,11 @@ fn create_tunnel_wizard(ui: &Ui, role: &str) {
                                         "the link given by the Iran server, starting with backhaul://",
                                         None) else { return };
                 match parse_link(&link) {
+                    Ok(data) if !token_ok(&data.token) => {
+                        ui.err(&format!(
+                            "This link's token is too weak ({}); links with a token shorter than {} characters are refused. On the Iran side, edit the tunnel, set a strong token, and paste the new link",
+                            token_weak_reason(&data.token).unwrap_or_default(), MIN_TOKEN_LEN));
+                    }
                     Ok(data) => {
                         let (host, port) = split_host_port(&data.addr).unwrap();
                         d.host = host;
@@ -1548,6 +1751,10 @@ fn pick_tunnel(ui: &Ui, title: &str, role: &str) -> Option<Tunnel> {
                  i + 1, t.name,
                  if t.role == "server" { "server/Iran" } else { "client/Kharej" },
                  t.transport, t.port, status);
+        if let Some(reason) = tunnel_weak_token_reason(t) {
+            println!("     WARNING: weak token ({}); starting is refused until you edit this tunnel and set a token of at least {} characters",
+                     reason, MIN_TOKEN_LEN);
+        }
     }
     println!("  0) Back");
     loop {
@@ -1657,6 +1864,12 @@ fn edit_tunnel(ui: &Ui, t: &mut Tunnel) {
     }
     if ask_advanced(ui, &mut d, false).is_none() { return; }
     if setup_tls_cert(ui, &mut d).is_none() { return; }
+    if let Some(reason) = token_weak_reason(&d.token) {
+        ui.err(&format!(
+            "Refusing to save: {}. Set a token of at least {} characters (the same token on both sides)",
+            reason, MIN_TOKEN_LEN));
+        return;
+    }
     // close old firewall rules, write new config, reopen, restart
     fw_close(ui, &t.fw_cleanup);
     t.transport = d.transport.clone();
@@ -1668,7 +1881,7 @@ fn edit_tunnel(ui: &Ui, t: &mut Tunnel) {
             d.bind_addr = join_host_port(&host, d.port);
         }
     }
-    if let Err(e) = fs::write(t.config_path(), draft_config_toml(&d)) {
+    if let Err(e) = write_private(&t.config_path(), &draft_config_toml(&d)) {
         ui.err(&format!("Writing the config failed: {}", e));
         return;
     }
@@ -1938,8 +2151,8 @@ fn scheduled_restart_menu(ui: &Ui, role: &str) {
     let timer = format!(
 "[Unit]\nDescription=Daily restart of Backhaul tunnel {}\n\n[Timer]\nOnCalendar=*-*-* {}:00\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n",
         t.name, time);
-    if fs::write(dir.join(t.restart_unit_name()), restart_unit).is_err()
-        || fs::write(dir.join(t.timer_name()), timer).is_err() {
+    if write_public(&dir.join(t.restart_unit_name()), &restart_unit).is_err()
+        || write_public(&dir.join(t.timer_name()), &timer).is_err() {
         ui.err("Writing the timer failed");
         return;
     }
@@ -1984,13 +2197,23 @@ fn backup_menu(ui: &Ui, role: &str) {
                                 "this file contains the tunnel tokens; keep it private",
                                 Some(&default)) else { return };
         if let Err(e) = ensure_dirs() { ui.err(&e); return; }
+        harden_existing_permissions();
+        // The backup contains tokens and TLS keys: create it 0600
+        // first (tar truncates the existing file, keeping its mode)
+        // and chmod again afterwards in case tar replaced it.
+        if let Err(e) = write_private(Path::new(&path), "") {
+            ui.err(&format!("Backup failed: cannot create {} ({})", path, e));
+            return;
+        }
         let cmd: Vec<String> = vec![tar, "-czf".into(), path.clone(),
             "-C".into(), managed_dir().display().to_string(),
             "tunnels".into(), "certs".into(), "role.txt".into()];
         let (ok, out) = run_quiet(&cmd);
         if ok {
-            ui.ok(&format!("Backup created: {}", path));
+            set_mode(Path::new(&path), 0o600);
+            ui.ok(&format!("Backup created: {} (permissions 0600; it contains tokens, keep it private)", path));
         } else {
+            let _ = fs::remove_file(&path);
             ui.err(&format!("Backup failed: {}", out.lines().next().unwrap_or("")));
         }
     } else {
@@ -2011,6 +2234,7 @@ fn backup_menu(ui: &Ui, role: &str) {
             ui.err(&format!("Restore failed: {}", out.lines().next().unwrap_or("")));
             return;
         }
+        harden_existing_permissions();
         let tunnels = load_tunnels_role(role);
         ui.ok(&format!("Restore complete; {} tunnel(s) on this side were restored", tunnels.len()));
         let Some(start) = ui.ask_yes_no("Start all tunnels?",
@@ -2085,42 +2309,116 @@ fn update_menu(ui: &Ui, role: &str) {
         ui.err("Downloading the binary failed");
         return;
     }
-    // checksum verify
+    // Checksum verification is fail-closed: a missing/empty
+    // checksums.txt, a missing entry for this asset, no SHA-256
+    // tool, or a mismatch all abort the update. "Checksum
+    // verified" is printed only after a real match.
     let sums_path = dir.join("checksums.txt");
     let (sok, _) = fetch(&format!("{}/checksums.txt", base), Some(&sums_path.display().to_string()));
-    if sok {
-        if let (Ok(sums), Some(sha)) = (fs::read_to_string(&sums_path), which_tool("sha256sum")) {
-            let expected = sums.lines()
-                .find(|l| l.contains(&asset))
-                .and_then(|l| l.split_whitespace().next())
-                .unwrap_or("").to_string();
-            let (_, out) = run_quiet(&[sha, bin_path.display().to_string()]);
-            let actual = out.split_whitespace().next().unwrap_or("").to_string();
-            if !expected.is_empty() && expected != actual {
-                ui.err("Checksum mismatch; update cancelled (was the file tampered with?)");
-                return;
-            }
-            ui.ok("Checksum verified");
-        }
-    } else {
-        ui.note("checksums.txt was not in the release; continuing without a checksum");
+    if !sok {
+        ui.err("Update cancelled: checksums.txt could not be downloaded, so the new binary cannot be verified");
+        return;
     }
+    let sums = match fs::read_to_string(&sums_path) {
+        Ok(s) if !s.trim().is_empty() => s,
+        _ => {
+            ui.err("Update cancelled: checksums.txt is missing or empty, so the new binary cannot be verified");
+            return;
+        }
+    };
+    let expected = sums.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let hash = f.next()?;
+            let name = f.next()?;
+            if name == asset || name == format!("*{}", asset) {
+                Some(hash.to_ascii_lowercase())
+            } else { None }
+        })
+        .next()
+        .unwrap_or_default();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        ui.err(&format!(
+            "Update cancelled: checksums.txt has no valid SHA-256 entry for {}", asset));
+        return;
+    }
+    let sha_cmd: Vec<String> = if let Some(sha) = which_tool("sha256sum") {
+        vec![sha, bin_path.display().to_string()]
+    } else if let Some(sha) = which_tool("shasum") {
+        vec![sha, "-a".into(), "256".into(), bin_path.display().to_string()]
+    } else {
+        ui.err("Update cancelled: no sha256sum/shasum tool found, so the new binary cannot be verified");
+        return;
+    };
+    let (sha_ok, out) = run_quiet(&sha_cmd);
+    let actual = out.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    if !sha_ok || actual.len() != 64 {
+        ui.err("Update cancelled: computing the SHA-256 of the downloaded binary failed");
+        return;
+    }
+    if actual != expected {
+        ui.err("Checksum mismatch; update cancelled (was the file tampered with?)");
+        return;
+    }
+    ui.ok("Checksum verified");
+    // Stage the new binary next to the current one, back the
+    // current binary up, and test the new binary (-v and -h, and
+    // it must report the expected version) BEFORE replacing
+    // anything. Any failure leaves the current binary in place;
+    // a failure after the swap rolls back from the backup.
     let exe = exe_path();
-    let new_path = exe.with_extension("new");
+    let new_path = PathBuf::from(format!("{}.new", exe.display()));
+    let bak_path = PathBuf::from(format!("{}.bak", exe.display()));
     if fs::copy(&bin_path, &new_path).is_err() {
         ui.err(&format!("Writing to {} failed (are you root?)", new_path.display()));
         return;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&new_path, fs::Permissions::from_mode(0o755));
-    }
-    if fs::rename(&new_path, &exe).is_err() {
-        ui.err("Replacing the binary failed");
+    set_mode(&new_path, 0o755);
+    let test_binary = |path: &Path| -> bool {
+        let (vok, vout) = run_quiet(&[path.display().to_string(), "-v".into()]);
+        let (hok, _) = run_quiet(&[path.display().to_string(), "-h".into()]);
+        vok && hok && vout.contains(latest.trim_start_matches('v'))
+    };
+    if !test_binary(&new_path) {
+        let _ = fs::remove_file(&new_path);
+        ui.err("Update cancelled: the downloaded binary failed its -v/-h test or reports the wrong version; the current binary was not touched");
         return;
     }
-    ui.ok(&format!("Update complete: {}", latest));
+    if fs::copy(&exe, &bak_path).is_err() {
+        let _ = fs::remove_file(&new_path);
+        ui.err(&format!(
+            "Update cancelled: could not back up the current binary to {} (are you root?)",
+            bak_path.display()));
+        return;
+    }
+    set_mode(&bak_path, 0o755);
+    let rollback = |ui: &Ui| {
+        let tmp = PathBuf::from(format!("{}.rollback", exe.display()));
+        if fs::copy(&bak_path, &tmp).is_ok() {
+            set_mode(&tmp, 0o755);
+            if fs::rename(&tmp, &exe).is_ok() {
+                ui.note(&format!("Rolled back to the previous binary (backup kept at {})",
+                                 bak_path.display()));
+                return;
+            }
+        }
+        ui.err(&format!(
+            "Rollback failed; restore the previous binary manually from {}",
+            bak_path.display()));
+    };
+    if fs::rename(&new_path, &exe).is_err() {
+        let _ = fs::remove_file(&new_path);
+        ui.err("Replacing the binary failed");
+        if !exe.exists() { rollback(ui); }
+        return;
+    }
+    if !test_binary(&exe) {
+        ui.err("The new binary failed its -v/-h test after installation; rolling back");
+        rollback(ui);
+        return;
+    }
+    ui.ok(&format!("Update complete: {} (previous binary kept at {})",
+                   latest, bak_path.display()));
     for mut t in load_tunnels_role(role) {
         if tunnel_active(&t) {
             restart_tunnel(ui, &mut t);
@@ -2209,6 +2507,7 @@ pub fn run_menu() {
         ui.err(&format!("Creating the settings folder failed: {}", e));
         ui.note("If you are not root, settings are saved in ~/.config/backhaul");
     }
+    harden_existing_permissions();
     // Role first, every run (previous choice shown, Enter keeps it).
     'role_loop: loop {
         let Some(role) = ask_role(&ui) else { break };

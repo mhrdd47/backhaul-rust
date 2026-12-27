@@ -83,7 +83,9 @@ save_role() {
   [ -n "$ROLE" ] || return 0
   if [ "$(id -u)" = "0" ]; then _role_dir="/etc/backhaul"; else _role_dir="${HOME}/.config/backhaul"; fi
   mkdir -p "$_role_dir" 2>/dev/null || return 0
+  chmod 700 "$_role_dir" 2>/dev/null || true
   printf '%s\n' "$ROLE" > "${_role_dir}/role.txt" 2>/dev/null || true
+  chmod 600 "${_role_dir}/role.txt" 2>/dev/null || true
 }
 
 # Download this role's example configs only (never overwrite, never
@@ -96,8 +98,10 @@ fetch_configs() {
   say "Role: ${ROLE} - downloading only ${ROLE} sample configs"
   for f in $CONFIG_FILES; do
     if [ -f "./${f}" ]; then
+      chmod 600 "./${f}" 2>/dev/null || true
       say "Keeping existing ./${f}"
     elif download "${RAW_BASE}/${f}" "./${f}" 2>/dev/null; then
+      chmod 600 "./${f}" 2>/dev/null || true
       say "Downloaded example config ./${f}"
     else
       warn "could not download ${f}; get it from https://github.com/${REPO}"
@@ -105,30 +109,45 @@ fetch_configs() {
   done
 }
 
-# Verify SHA-256 against the release checksums.txt when present.
+# Verify SHA-256 against the release checksums.txt. Fail closed:
+# a missing/empty checksums.txt, no entry for this asset, no
+# SHA-256 tool, or a mismatch aborts the install (die). The
+# source-build fallback below is only for "no prebuilt binary at
+# all" and is never reached on a checksum failure, because die
+# exits the script.
 verify_checksum() { # verify_checksum FILE ASSET_NAME
-  if download "${RELEASE_BASE}/checksums.txt" "${TMP}/checksums.txt" 2>/dev/null \
-     && [ -s "${TMP}/checksums.txt" ]; then
-    expected="$(awk -v a="$2" '$2 == a || $2 == "*" a {print $1}' "${TMP}/checksums.txt" | head -n 1)"
-    if [ -z "$expected" ]; then
-      warn "checksums.txt has no entry for $2; skipping checksum verification"
-      return 0
-    fi
-    if command -v sha256sum >/dev/null 2>&1; then
-      actual="$(sha256sum "$1" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-      actual="$(shasum -a 256 "$1" | awk '{print $1}')"
-    else
-      warn "no sha256sum/shasum available; skipping checksum verification"
-      return 0
-    fi
-    if [ "$actual" != "$expected" ]; then
-      die "checksum mismatch for $2 (expected ${expected}, got ${actual}); aborting"
-    fi
-    say "Checksum verified (sha256) for $2"
-  else
-    warn "no checksums.txt in the latest release; skipping checksum verification"
+  if ! download "${RELEASE_BASE}/checksums.txt" "${TMP}/checksums.txt" 2>/dev/null \
+     || [ ! -s "${TMP}/checksums.txt" ]; then
+    die "checksums.txt is missing or empty in the latest release; refusing to install an unverified binary"
   fi
+  expected="$(awk -v a="$2" '$2 == a || $2 == "*" a {print $1}' "${TMP}/checksums.txt" | head -n 1)"
+  if [ -z "$expected" ]; then
+    die "checksums.txt has no entry for $2; refusing to install an unverified binary"
+  fi
+  case "$expected" in
+    *[!0-9a-fA-F]*)
+      die "checksums.txt entry for $2 is not a valid SHA-256; refusing to install" ;;
+  esac
+  if [ "${#expected}" -ne 64 ]; then
+    die "checksums.txt entry for $2 is not a valid SHA-256; refusing to install"
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$1" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$1" | awk '{print $1}')"
+  else
+    die "no sha256sum/shasum available; refusing to install an unverified binary"
+  fi
+  if [ -z "$actual" ]; then
+    die "could not compute SHA-256 of $2; refusing to install"
+  fi
+  # Case-insensitive compare (checksums.txt is normally lowercase).
+  expected_lc="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+  actual_lc="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+  if [ "$actual_lc" != "$expected_lc" ]; then
+    die "checksum mismatch for $2 (expected ${expected}, got ${actual}); aborting"
+  fi
+  say "Checksum verified (sha256) for $2"
 }
 
 # 1) Try the prebuilt release binary.
@@ -172,7 +191,7 @@ else
   # Keep example configs next to the user for reference.
   for f in $CONFIG_FILES; do
     if [ -f "${SRC_DIR}/${f}" ] && [ ! -f "./${f}" ]; then
-      cp "${SRC_DIR}/${f}" "./${f}" || true
+      cp "${SRC_DIR}/${f}" "./${f}" && chmod 600 "./${f}" 2>/dev/null || true
     fi
   done
   fetch_configs
